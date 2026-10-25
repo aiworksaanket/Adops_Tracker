@@ -27,15 +27,12 @@ Closing the panel does not delete a saved entry.
 
 ## Windows
 
-Teammates install the per-user setup program. It does not need an administrator password. The `.msi` from the private `windows-installers` artifact is the alternative installer. Both are unsigned. The public download below is the setup `.exe` only. It is not live until that download location is approved.
+Teammates install the per-user setup program. It does not need an administrator password. The `.msi` from the private `windows-installers` artifact is the alternative installer. Both are unsigned. The public download is the setup `.exe` only.
 
-Paste this into PowerShell. It downloads the latest setup program, installs it for the current user, and opens the app:
+Paste this one line into PowerShell. It downloads the latest setup program, installs it for the current user, and opens the app:
 
 ```powershell
-$exe = Join-Path $env:TEMP "AdOpsWorkTracker-setup.exe"
-Invoke-WebRequest -Uri "https://github.com/aiworksaanket/adops-tracker-install/releases/latest/download/AdOpsWorkTracker-setup.exe" -OutFile $exe -UseBasicParsing
-Start-Process -FilePath $exe -ArgumentList "/S" -Wait
-Start-Process "$env:LOCALAPPDATA\AdOps Work Tracker\adops-tracker.exe"
+$exe = Join-Path $env:TEMP "AdOpsWorkTracker-setup.exe"; Invoke-WebRequest -Uri "https://github.com/aiworksaanket/adops-tracker-install/releases/latest/download/AdOpsWorkTracker-setup.exe" -OutFile $exe -UseBasicParsing; Start-Process -FilePath $exe -ArgumentList "/S" -Wait; Start-Process "$env:LOCALAPPDATA\AdOps Work Tracker\adops-tracker.exe"
 ```
 
 If SmartScreen says **Windows protected your PC**, choose **More info**, then **Run anyway**. If WebView2 is missing, the installer downloads it, so the machine needs a network connection that one time.
