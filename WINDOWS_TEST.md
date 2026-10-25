@@ -11,7 +11,7 @@ https://docs.google.com/spreadsheets/d/1aMmpasd-bkrd7Clrtd5hHcbTkIqnOcDj1QY_N0p5
 - [ ] SmartScreen shows the unsigned warning. **More info → Run anyway** opens the installer.
 - [ ] Install finishes for the current user without an administrator password.
 - [ ] The first launch opens Settings, not the quick-entry panel.
-- [ ] Settings asks for the associate name, the service account email, the sheet link, and the key paste.
+- [ ] Settings already shows the service account email and the test sheet link. It asks for the associate name and the key paste.
 
 ## Save one entry
 
@@ -20,7 +20,7 @@ https://docs.google.com/spreadsheets/d/1aMmpasd-bkrd7Clrtd5hHcbTkIqnOcDj1QY_N0p5
 - [ ] Copy one subject line, press Shift+Z, and the panel opens with that subject.
 - [ ] Choose a platform, a task type, and minutes, then save.
 - [ ] The panel closes. Reopen it and the entry shows Queued, then Synced after the sheet accepts it.
-- [ ] On the test sheet, the row is on the work day's month tab and matches the hand-entered row's dropdown chips, date format, and alignment. The task time is a number in the Mins column. Date and Completed Date are real dates shown as MM-DD-YYYY. Column L has the Entry ID and is hidden. The app does not write Total Min or Total Hr.
+- [ ] On the test sheet, the row is on that associate's month tab (`Sanket - Oct`, or `Sanket - Nov 2026` for a new month) and matches the hand-entered row's dropdown chips, date format, and alignment. The task time is a number in the Mins column. Date and Completed Date are real dates shown as MM-DD-YYYY. Column L has the Entry ID and is hidden. The row is not on another associate's tab. A normal save does not type Total Min or Total Hr.
 
 ## DPAPI key survives a restart
 

@@ -2,9 +2,10 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tracker_core::{
-    format_sheet_date, match_dropdown_option, month_tab_name, Clock, DailyLimitOutcome, EditInput,
-    Error, Field, GoogleSheet, LimitBand, Removal, RowTemplate, SaveOutcome, SheetPort,
-    SystemClock, TaskInput, DAILY_TARGET_MINUTES, DAILY_WARNING_MINUTES, TEST_SPREADSHEET_ID,
+    find_associate_tab, format_sheet_date, match_dropdown_option, month_abbrev, previous_month,
+    Clock, DailyLimitOutcome, EditInput, Error, Field, GoogleSheet, LimitBand, Removal,
+    RowTemplate, SaveOutcome, SheetPort, SystemClock, TaskInput, DAILY_TARGET_MINUTES,
+    DAILY_WARNING_MINUTES, TEST_SPREADSHEET_ID,
 };
 use zeroize::Zeroize;
 
@@ -103,9 +104,11 @@ pub fn session(state: State<'_, AppState>) -> SessionDto {
     let (email, sheet_link, key_saved) = connection_snapshot(&state);
     let choices = template_for_session(&state);
     let notice = tracker.database().sync_notice().ok().flatten().or_else(|| {
-        if email.is_none() || sheet_link.is_none() || !key_saved {
+        if !key_saved {
+            Some("Sync has not started. Paste the service account key in Settings.".into())
+        } else if email.is_none() || sheet_link.is_none() {
             Some(
-                "Sync has not started. Add the service account email, the test sheet link, and the key in Settings."
+                "Sync has not started. Add the service account email and the test sheet link in Settings."
                     .into(),
             )
         } else {
@@ -216,9 +219,11 @@ pub enum AssociateSave {
         name: String,
         message: String,
     },
+    #[allow(dead_code)]
     NotInSheet {
         name: String,
     },
+    #[allow(dead_code)]
     NotChecked {
         name: String,
         message: String,
@@ -251,20 +256,16 @@ pub fn save_associate(
             let message = format!("Matched existing associate: {sheet_name}");
             (sheet_name, message)
         }
-        Lookup::Missing if !confirm_unlisted => {
-            return AssociateSave::NotInSheet {
-                name: trimmed.to_string(),
+        Lookup::Missing => {
+            return AssociateSave::Invalid {
+                message: "That name is not in the Associate dropdown.".into(),
             };
         }
-        Lookup::Missing => (trimmed.to_string(), String::new()),
-        Lookup::Unchecked(message) if !confirm_unlisted => {
-            return AssociateSave::NotChecked {
-                name: trimmed.to_string(),
-                message,
-            };
+        Lookup::NoTab(message) | Lookup::Unchecked(message) => {
+            return AssociateSave::Invalid { message };
         }
-        Lookup::Unchecked(_) => (trimmed.to_string(), String::new()),
     };
+    let _ = confirm_unlisted;
     let current = state.tracker.associate_name().ok().flatten();
     let changed = current
         .as_deref()
@@ -349,6 +350,7 @@ pub fn store_key(state: State<'_, AppState>, mut key_json: String) -> Result<(),
 enum Lookup {
     Matched(String),
     Missing,
+    NoTab(String),
     Unchecked(String),
 }
 
@@ -375,16 +377,33 @@ fn lookup_associate(state: &AppState, trimmed: &str) -> Lookup {
         Err(error) => return Lookup::Unchecked(error.to_string()),
     };
     drop(key);
-    let tab = month_tab_name(SystemClock.work_date());
-    let template = match sheet.row_template(&tab) {
+    let titles = match sheet.tab_titles() {
+        Ok(titles) => titles,
+        Err(error) => return Lookup::Unchecked(error.to_string()),
+    };
+    let Some(template_tab) = titles.first().cloned() else {
+        return Lookup::Unchecked("The sheet has no tabs to check.".into());
+    };
+    let template = match sheet.row_template(&template_tab) {
         Ok(template) => template,
         Err(error) => return Lookup::Unchecked(error.to_string()),
     };
     remember_sheet_choices(state, template.clone());
-    match match_dropdown_option(trimmed, &template.associate_options) {
-        Some(name) => Lookup::Matched(name.to_string()),
-        None => Lookup::Missing,
+    let Some(name) = match_dropdown_option(trimmed, &template.associate_options) else {
+        return Lookup::Missing;
+    };
+    let work_date = SystemClock.work_date();
+    let has_tab = find_associate_tab(&titles, name, work_date).is_some()
+        || find_associate_tab(&titles, name, previous_month(work_date)).is_some();
+    if has_tab {
+        return Lookup::Matched(name.to_string());
     }
+    Lookup::NoTab(format!(
+        "No tab for {}. Expected \"{} - {}\".",
+        name.trim(),
+        name.trim(),
+        month_abbrev(work_date)
+    ))
 }
 
 fn template_for_session(state: &AppState) -> Option<RowTemplate> {
@@ -413,8 +432,14 @@ fn fetch_template(state: &AppState) -> Option<RowTemplate> {
     };
     let mut sheet = GoogleSheet::connect(TEST_SPREADSHEET_ID, key.expose()).ok()?;
     drop(key);
-    let tab = month_tab_name(SystemClock.work_date());
-    sheet.row_template(&tab).ok()
+    let titles = sheet.tab_titles().ok()?;
+    let work_date = SystemClock.work_date();
+    let associate = state.tracker.associate_name().ok().flatten();
+    let tab = associate
+        .as_deref()
+        .and_then(|name| find_associate_tab(&titles, name, work_date))
+        .or_else(|| titles.first().map(String::as_str))?;
+    sheet.row_template(tab).ok()
 }
 
 fn remember_sheet_choices(state: &AppState, template: RowTemplate) {

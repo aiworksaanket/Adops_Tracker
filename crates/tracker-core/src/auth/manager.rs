@@ -8,6 +8,14 @@ use crate::error::Error;
 /// Shown during setup, and again when Google returns a permission error.
 pub const SHEET_SHARE_INSTRUCTIONS: &str = "Share the Google Sheet with the service account email as Editor. The app cannot write to the sheet until that share is in place.";
 
+/// Filled in on a clean install. The user can change either value in Settings.
+pub const DEFAULT_SERVICE_ACCOUNT_EMAIL: &str =
+    "searchtest@searchtest-511520.iam.gserviceaccount.com";
+
+/// The test sheet. Sync still refuses any other spreadsheet id.
+pub const DEFAULT_SHEET_LINK: &str =
+    "https://docs.google.com/spreadsheets/d/1aMmpasd-bkrd7Clrtd5hHcbTkIqnOcDj1QY_N0p5PTI/edit?usp=sharing";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetupGap {
     ServiceAccountEmail,
@@ -29,6 +37,26 @@ pub struct Credentials<S> {
 impl<S: SecretStore> Credentials<S> {
     pub fn new(db: Database, store: S) -> Self {
         Self { db, store }
+    }
+
+    /// Fill a missing email or sheet link with the test-sheet defaults.
+    pub fn apply_defaults(&self) -> Result<(), Error> {
+        if self
+            .service_account_email()?
+            .filter(|email| !email.trim().is_empty())
+            .is_none()
+        {
+            self.db
+                .set_service_account_email(DEFAULT_SERVICE_ACCOUNT_EMAIL)?;
+        }
+        if self
+            .sheet_link()?
+            .filter(|link| !link.trim().is_empty())
+            .is_none()
+        {
+            self.db.set_sheet_link(DEFAULT_SHEET_LINK)?;
+        }
+        Ok(())
     }
 
     /// There is no login. The user pastes their service account email and sheet link.

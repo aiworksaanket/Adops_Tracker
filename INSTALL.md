@@ -15,12 +15,10 @@ The service account key is not inside the installer. You paste it once after ins
 3. Eject the disk image.
 4. In Applications, Control-click **AdOps Work Tracker** and choose **Open**.
 5. If macOS says it cannot verify the developer, choose **Open**. On newer macOS, if that choice is missing: open **System Settings → Privacy & Security**, find the blocked-app note, choose **Open Anyway**, then **Open**.
-6. When Settings opens, fill in all four fields:
-   - Associate name
-   - Service account email
-   - The test sheet link above
+6. When Settings opens, the service account email and the test sheet link are already filled in. You can change them. Enter:
+   - Associate name (it must match a dropdown name that already has a tab, such as `Himanshu - Oct`)
    - The service account key JSON, pasted once
-7. Save the name and save the connection. The key field clears after it is stored. Settings should then say the key is saved.
+7. Save the name. The key field clears after it is stored. Settings should then say the key is saved.
 8. In Google Sheets, share the test sheet with the service account email as **Editor**.
 9. Allow the shortcut: **System Settings → Privacy & Security → Accessibility**, and turn on **AdOps Work Tracker**. Quit the app from the menu bar and open it again if the shortcut stays unavailable.
 10. Copy a subject line, press Shift+Z, fill in the task, and save. The panel closes. The entry stays queued until the sheet accepts it.
@@ -29,15 +27,20 @@ Closing the panel does not delete a saved entry.
 
 ## Windows
 
-Use `AdOps Work Tracker_0.1.0_x64-setup.exe` from the GitHub Actions artifact named `windows-installers`. The `.msi` in that same artifact is the other installer. Either one is unsigned.
+Teammates install the per-user setup program. It does not need an administrator password. The `.msi` from the private `windows-installers` artifact is the alternative installer. Both are unsigned. The public download below is the setup `.exe` only. It is not live until that download location is approved.
 
-1. Download the installer.
-2. Start it. If SmartScreen says **Windows protected your PC**, choose **More info**, then **Run anyway**.
-3. Finish the install. It installs for the current user and does not need an administrator password. If WebView2 is missing, the installer downloads it, so the machine needs a network connection that one time.
-4. Open **AdOps Work Tracker** from the Start menu. Settings opens.
-5. Fill in the associate name, the service account email, the test sheet link, and paste the key once. Save both parts.
-6. Share the test sheet with the service account email as **Editor**.
-7. Copy a subject line and press Shift+Z.
+Paste this into PowerShell. It downloads the latest setup program, installs it for the current user, and opens the app:
+
+```powershell
+$exe = Join-Path $env:TEMP "AdOpsWorkTracker-setup.exe"
+Invoke-WebRequest -Uri "https://github.com/aiworksaanket/adops-tracker-install/releases/latest/download/AdOpsWorkTracker-setup.exe" -OutFile $exe -UseBasicParsing
+Start-Process -FilePath $exe -ArgumentList "/S" -Wait
+Start-Process "$env:LOCALAPPDATA\AdOps Work Tracker\adops-tracker.exe"
+```
+
+If SmartScreen says **Windows protected your PC**, choose **More info**, then **Run anyway**. If WebView2 is missing, the installer downloads it, so the machine needs a network connection that one time.
+
+Settings opens on the first launch. The service account email and the test sheet link are already filled in. Enter the associate name and paste the key once. Share the test sheet with the service account email as **Editor**. Copy a subject line and press Shift+Z.
 
 ## After setup
 

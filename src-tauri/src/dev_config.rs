@@ -14,18 +14,23 @@ use tracker_core::KeyStatus;
 use crate::state::AppState;
 
 pub fn apply_if_settings_empty(state: &AppState) {
-    if !settings_empty(state) {
-        return;
-    }
     let Some(config) = load_config() else {
         return;
     };
-    let mut key_json = match fs::read_to_string(&config.key_path) {
-        Ok(text) => text,
-        Err(_) => {
-            eprintln!("Dev config key file could not be read.");
-            return;
+    let (email_missing, link_missing, key_missing) = settings_gaps(state);
+    if !email_missing && !link_missing && !key_missing {
+        return;
+    }
+    let mut key_json = if key_missing {
+        match fs::read_to_string(&config.key_path) {
+            Ok(text) => text,
+            Err(_) => {
+                eprintln!("Dev config key file could not be read.");
+                return;
+            }
         }
+    } else {
+        String::new()
     };
     let saved = {
         let Ok(mut credentials) = state.credentials.lock() else {
@@ -33,8 +38,16 @@ pub fn apply_if_settings_empty(state: &AppState) {
             eprintln!("Dev config could not be applied.");
             return;
         };
-        let connection = credentials.save_connection(&config.email, &config.sheet_link);
-        let key = credentials.store_key(&key_json);
+        let connection = if email_missing || link_missing {
+            credentials.save_connection(&config.email, &config.sheet_link)
+        } else {
+            Ok(())
+        };
+        let key = if key_missing {
+            credentials.store_key(&key_json)
+        } else {
+            Ok(())
+        };
         connection.and(key)
     };
     key_json.zeroize();
@@ -43,9 +56,9 @@ pub fn apply_if_settings_empty(state: &AppState) {
     }
 }
 
-fn settings_empty(state: &AppState) -> bool {
+fn settings_gaps(state: &AppState) -> (bool, bool, bool) {
     let Ok(mut credentials) = state.credentials.lock() else {
-        return false;
+        return (true, true, true);
     };
     let email_missing = credentials
         .service_account_email()
@@ -60,7 +73,7 @@ fn settings_empty(state: &AppState) -> bool {
         .filter(|link| !link.trim().is_empty())
         .is_none();
     let key_missing = credentials.key_status().ok() != Some(KeyStatus::Available);
-    email_missing && link_missing && key_missing
+    (email_missing, link_missing, key_missing)
 }
 
 struct DevConfig {

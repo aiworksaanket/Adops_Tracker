@@ -383,7 +383,7 @@ async function openSettings(): Promise<void> {
   const firstRun = setupIncomplete(session);
   setupNote.hidden = !firstRun;
   setupNote.textContent = firstRun
-    ? "Before the first save, enter your associate name, the service account email, the test sheet link, and paste the key once."
+    ? "Enter your associate name and paste the service account key once. The test sheet link and service account email are filled in. You can change them."
     : "";
   associateMessage.hidden = true;
   associateMessage.textContent = "";

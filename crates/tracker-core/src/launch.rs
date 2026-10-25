@@ -1,6 +1,7 @@
-/// A clean launch opens Settings until the associate name, the service
-/// account email, the sheet link, and the key are all saved. Surrounding
-/// whitespace does not count as a saved value.
+/// A clean launch opens Settings until the associate name and the key are
+/// saved. The test sheet link and service account email are filled in by
+/// default and can be changed. Surrounding whitespace does not count as a
+/// saved value.
 pub fn launch_needs_settings(
     associate: Option<&str>,
     email: Option<&str>,
@@ -40,7 +41,12 @@ mod tests {
 
     #[test]
     fn whitespace_does_not_count_as_saved() {
-        assert!(launch_needs_settings(Some("  "), Some(" "), Some("\n"), true));
+        assert!(launch_needs_settings(
+            Some("  "),
+            Some(" "),
+            Some("\n"),
+            true
+        ));
     }
 
     #[test]

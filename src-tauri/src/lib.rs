@@ -26,6 +26,12 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             let opened = AppState::open()?;
+            {
+                let credentials = opened.credentials.lock().map_err(|_| {
+                    tracker_core::Error::Sheet("Settings could not be opened.".into())
+                })?;
+                credentials.apply_defaults()?;
+            }
             #[cfg(debug_assertions)]
             dev_config::apply_if_settings_empty(&opened);
             let needs_setup = setup_incomplete(&opened);

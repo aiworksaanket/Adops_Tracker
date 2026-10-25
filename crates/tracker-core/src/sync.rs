@@ -4,8 +4,9 @@ use crate::db::{Database, PendingWrite};
 use crate::error::Error;
 use crate::model::{Entry, PreEdit, COMPLETED_STATUS};
 use crate::sheet::{
-    format_sheet_date, insert_index, is_exact_month_tab, match_dropdown_option, month_tab_name,
-    sheets_date_serial, RowTemplate, SheetCell, MINS_COLUMN_INDEX,
+    associate_label, find_associate_tab, format_sheet_date, insert_index, is_associate_month_tab,
+    match_dropdown_option, new_month_tab_name, previous_month, sheets_date_serial, RowTemplate,
+    SheetCell, MINS_COLUMN_INDEX,
 };
 
 /// One sheet the sync worker can read and update. HTTP stays behind this.
@@ -29,6 +30,9 @@ pub trait SheetPort {
     fn hide_entry_id_column(&mut self, title: &str) -> Result<(), Error>;
     fn ensure_entry_id_header(&mut self, title: &str) -> Result<(), Error>;
     fn associate_values(&mut self) -> Result<Vec<String>, Error>;
+    /// Copy `source_title` to `new_title`, then clear the copied task rows.
+    /// An existing tab is left as it is. This never deletes or renames a tab.
+    fn duplicate_month_tab(&mut self, source_title: &str, new_title: &str) -> Result<(), Error>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,7 +67,7 @@ impl SyncOutcome {
     pub fn notice(&self) -> Option<String> {
         match self {
             SyncOutcome::MissingTab { tab, .. } => Some(format!(
-                "{tab} is not in the sheet. These entries stay queued."
+                "{tab} is not in the sheet, and it could not be created from the previous month. These entries stay queued."
             )),
             SyncOutcome::NeedsReview { message, .. } => Some(message.clone()),
             SyncOutcome::Failed { message, .. } | SyncOutcome::Detached { message, .. } => {
@@ -160,18 +164,11 @@ fn sync_entry(sheet: &mut impl SheetPort, entry: &Entry) -> Result<SyncOutcome, 
     if entry.pending_delete {
         return delete_from_sheet(sheet, entry);
     }
-    let tab = month_tab_name(entry.work_date);
-    let titles = sheet.tab_titles()?;
-    let Some(destination) = titles
-        .into_iter()
-        .find(|title| title.trim() == tab && is_exact_month_tab(title))
-    else {
-        return Ok(SyncOutcome::MissingTab {
-            entry_id: entry.entry_id.clone(),
-            tab,
-        });
+    let destination = match ensure_destination(sheet, entry) {
+        Ok(title) => title,
+        Err(outcome) => return Ok(outcome),
     };
-    let hits = locate(sheet, &entry.entry_id)?;
+    let hits = locate(sheet, entry)?;
     if hits.len() > 1 {
         return Ok(review(
             entry,
@@ -248,7 +245,7 @@ fn move_row(
 }
 
 fn delete_from_sheet(sheet: &mut impl SheetPort, entry: &Entry) -> Result<SyncOutcome, Error> {
-    let hits = locate(sheet, &entry.entry_id)?;
+    let hits = locate(sheet, entry)?;
     if hits.len() > 1 {
         return Ok(review(
             entry,
@@ -302,14 +299,42 @@ fn insert_new(
     })
 }
 
-fn locate(sheet: &mut impl SheetPort, entry_id: &str) -> Result<Vec<Hit>, Error> {
+fn ensure_destination(sheet: &mut impl SheetPort, entry: &Entry) -> Result<String, SyncOutcome> {
+    let titles = sheet.tab_titles().map_err(|error| SyncOutcome::Failed {
+        entry_id: entry.entry_id.clone(),
+        message: error.to_string(),
+    })?;
+    if let Some(title) = find_associate_tab(&titles, &entry.associate, entry.work_date) {
+        return Ok(title.to_string());
+    }
+    let previous = previous_month(entry.work_date);
+    let Some(source) = find_associate_tab(&titles, &entry.associate, previous) else {
+        return Err(SyncOutcome::MissingTab {
+            entry_id: entry.entry_id.clone(),
+            tab: new_month_tab_name(&entry.associate, entry.work_date),
+        });
+    };
+    let label = associate_label(source).unwrap_or(entry.associate.trim());
+    let new_title = new_month_tab_name(label, entry.work_date);
+    match sheet.duplicate_month_tab(source, &new_title) {
+        Ok(()) => Ok(new_title),
+        Err(error) => Err(SyncOutcome::Failed {
+            entry_id: entry.entry_id.clone(),
+            message: format!(
+                "{new_title} could not be created. {error} These entries stay queued."
+            ),
+        }),
+    }
+}
+
+fn locate(sheet: &mut impl SheetPort, entry: &Entry) -> Result<Vec<Hit>, Error> {
     let mut hits = Vec::new();
     for title in sheet.tab_titles()? {
-        if !is_exact_month_tab(&title) {
+        if !same_associate_tab(&title, &entry.associate) {
             continue;
         }
         let grid = sheet.read_grid(&title)?;
-        for sheet_row in entry_id_rows(&grid, entry_id) {
+        for sheet_row in entry_id_rows(&grid, &entry.entry_id) {
             hits.push(Hit {
                 title: title.clone(),
                 sheet_row,
@@ -317,6 +342,20 @@ fn locate(sheet: &mut impl SheetPort, entry_id: &str) -> Result<Vec<Hit>, Error>
         }
     }
     Ok(hits)
+}
+
+fn same_associate_tab(title: &str, associate: &str) -> bool {
+    is_associate_month_tab(title)
+        && associate_label(title)
+            .is_some_and(|label| collapse_match(label) == collapse_match(associate))
+}
+
+fn collapse_match(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
 }
 
 fn update_existing(
@@ -481,9 +520,10 @@ fn cell(row: &[String], index: usize) -> &str {
 mod tests {
     use super::*;
     use crate::clock::FixedClock;
+    use crate::sheet::{month_clear_plan, MonthClear};
     use crate::validation::{validate_edit, EditInput, TaskInput};
     use crate::Tracker;
-    use chrono::{NaiveDate, TimeZone};
+    use chrono::{Datelike, NaiveDate, TimeZone};
 
     struct MemorySheet {
         tabs: Vec<Tab>,
@@ -507,7 +547,7 @@ mod tests {
                         hidden_entry_id: false,
                     },
                     Tab {
-                        title: "Oct 2026".to_string(),
+                        title: "Sanket - Oct".to_string(),
                         rows: vec![
                             header_row(),
                             vec!["10-19-2026".into(), "Already there".into()],
@@ -643,7 +683,7 @@ mod tests {
         fn associate_values(&mut self) -> Result<Vec<String>, Error> {
             let mut names = Vec::new();
             for tab in &self.tabs {
-                if !is_exact_month_tab(&tab.title) {
+                if !is_associate_month_tab(&tab.title) {
                     continue;
                 }
                 for row in &tab.rows {
@@ -654,6 +694,59 @@ mod tests {
             }
             Ok(names)
         }
+
+        fn duplicate_month_tab(
+            &mut self,
+            source_title: &str,
+            new_title: &str,
+        ) -> Result<(), Error> {
+            if self.tabs.iter().any(|tab| tab.title == new_title) {
+                return Ok(());
+            }
+            let source = self
+                .tabs
+                .iter()
+                .find(|tab| tab.title == source_title)
+                .ok_or_else(|| Error::Sheet(format!("{source_title} is not open.")))?;
+            let hidden_entry_id = source.hidden_entry_id;
+            let mut rows = source.rows.clone();
+            let plan = month_clear_plan(&rows)?;
+            apply_clear(&mut rows, &plan);
+            self.tabs.push(Tab {
+                title: new_title.to_string(),
+                rows,
+                hidden_entry_id,
+            });
+            Ok(())
+        }
+    }
+
+    fn apply_clear(rows: &mut Vec<Vec<String>>, plan: &MonthClear) {
+        if plan.delete_end > plan.delete_start && plan.delete_start < rows.len() {
+            let end = plan.delete_end.min(rows.len());
+            rows.drain(plan.delete_start..end);
+        }
+        for _ in 0..plan.blank_insert_count {
+            let at = plan.blank_insert_at.min(rows.len());
+            rows.insert(at, vec![String::new(); 12]);
+        }
+        write_formula(rows, plan.sum_row, &plan.sum_formula);
+        if let (Some(row), Some(formula)) = (plan.hour_row, plan.hour_formula.as_deref()) {
+            write_formula(rows, row, formula);
+        }
+    }
+
+    fn write_formula(rows: &mut [Vec<String>], row_number: i64, formula: &str) {
+        let Some(index) = usize::try_from(row_number - 1).ok() else {
+            return;
+        };
+        let Some(row) = rows.get_mut(index) else {
+            return;
+        };
+        if row.len() < 8 {
+            row.resize(8, String::new());
+        }
+        row[MINS_COLUMN_INDEX] = formula.to_string();
     }
 
     fn clock() -> FixedClock {
@@ -689,7 +782,7 @@ mod tests {
         let now = clock().now;
         let first = flush_pending(&db, &mut sheet, now).unwrap();
         assert!(matches!(first[0], SyncOutcome::Synced { sheet_row: 3, .. }));
-        let tab = sheet.tab_mut("Oct 2026").unwrap();
+        let tab = sheet.tab_mut("Sanket - Oct").unwrap();
         assert_eq!(tab.rows[2][1], "Phase B Campaign");
         assert_eq!(tab.rows[0][MINS_COLUMN_INDEX], "Mins");
         assert_eq!(tab.rows[2][MINS_COLUMN_INDEX], "30");
@@ -707,7 +800,7 @@ mod tests {
             second[0],
             SyncOutcome::Synced { sheet_row: 3, .. }
         ));
-        assert_eq!(sheet.tab_mut("Oct 2026").unwrap().rows.len(), 5);
+        assert_eq!(sheet.tab_mut("Sanket - Oct").unwrap().rows.len(), 5);
     }
 
     #[test]
@@ -729,7 +822,7 @@ mod tests {
             crate::outcome::EditOutcome::Saved(_)
         ));
         flush_pending(&db, &mut sheet, clock().now).unwrap();
-        let rows = &sheet.tab_mut("Oct 2026").unwrap().rows;
+        let rows = &sheet.tab_mut("Sanket - Oct").unwrap().rows;
         assert_eq!(rows[0][MINS_COLUMN_INDEX], "Mins");
         assert_eq!(rows[2][MINS_COLUMN_INDEX], "45");
         assert!(rows[2]
@@ -769,11 +862,14 @@ mod tests {
             db.apply_edit(&entry.entry_id, &valid, true).unwrap(),
             crate::outcome::EditOutcome::Saved(_)
         ));
-        let tab = sheet.tab_mut("Oct 2026").unwrap();
+        let tab = sheet.tab_mut("Sanket - Oct").unwrap();
         tab.rows[2][11] = "someone-else".into();
         let outcomes = flush_pending(&db, &mut sheet, clock().now).unwrap();
         assert!(matches!(outcomes[0], SyncOutcome::NeedsReview { .. }));
-        assert_eq!(sheet.tab_mut("Oct 2026").unwrap().rows[2][6], "Facebook");
+        assert_eq!(
+            sheet.tab_mut("Sanket - Oct").unwrap().rows[2][6],
+            "Facebook"
+        );
     }
 
     #[test]
@@ -792,14 +888,14 @@ mod tests {
         assert_eq!(db.count_entries_for_associate("sanket ").unwrap(), 1);
         assert_eq!(db.rename_associate("Sanket", "Sanket B").unwrap(), 1);
         let outcomes = flush_pending(&db, &mut sheet, clock().now).unwrap();
-        assert!(matches!(outcomes[0], SyncOutcome::NeedsReview { .. }));
+        assert!(matches!(outcomes[0], SyncOutcome::MissingTab { .. }));
         assert!(outcomes[0]
             .notice()
             .unwrap()
-            .contains("Associate \"Sanket B\" is not in the sheet dropdown."));
-        assert_eq!(sheet.tab_mut("Oct 2026").unwrap().rows[2][3], "Sanket ");
+            .contains("Sanket B - Oct 2026"));
+        assert_eq!(sheet.tab_mut("Sanket - Oct").unwrap().rows[2][3], "Sanket ");
         assert_eq!(
-            sheet.tab_mut("Oct 2026").unwrap().rows[2][11],
+            sheet.tab_mut("Sanket - Oct").unwrap().rows[2][11],
             entry.entry_id
         );
     }
@@ -810,7 +906,7 @@ mod tests {
         let mut sheet = MemorySheet::tracker();
         flush_pending(&db, &mut sheet, clock().now).unwrap();
         sheet.tabs.push(Tab {
-            title: "Nov 2026".into(),
+            title: "Sanket - Nov 2026".into(),
             rows: vec![header_row(), vec![String::new(); 12], total_min_row()],
             hidden_entry_id: false,
         });
@@ -832,11 +928,11 @@ mod tests {
             outcomes[0],
             SyncOutcome::Synced { sheet_row: 2, .. }
         ));
-        let october = &sheet.tab_mut("Oct 2026").unwrap().rows;
+        let october = &sheet.tab_mut("Sanket - Oct").unwrap().rows;
         assert!(october
             .iter()
             .all(|row| row.get(11).map(String::as_str) != Some(entry.entry_id.as_str())));
-        let november = &sheet.tab_mut("Nov 2026").unwrap().rows;
+        let november = &sheet.tab_mut("Sanket - Nov 2026").unwrap().rows;
         assert_eq!(november[1][0], "11-01-2026");
         assert_eq!(november[1][4], "11-01-2026");
         assert_eq!(november[1][10], "checked");
@@ -855,7 +951,7 @@ mod tests {
             minutes: "30".into(),
             task_type: "QA".into(),
             notes: String::new(),
-            work_date: "11-01-2026".into(),
+            work_date: "01-15-2027".into(),
         })
         .unwrap();
         assert!(matches!(
@@ -865,11 +961,12 @@ mod tests {
         let outcomes = flush_pending(&db, &mut sheet, clock().now).unwrap();
         assert!(matches!(outcomes[0], SyncOutcome::MissingTab { .. }));
         assert_eq!(
-            sheet.tab_mut("Oct 2026").unwrap().rows[2][11],
+            sheet.tab_mut("Sanket - Oct").unwrap().rows[2][11],
             entry.entry_id
         );
         assert_eq!(db.queued_count().unwrap(), 1);
-        assert!(db.sync_notice().unwrap().unwrap().contains("Nov 2026"));
+        assert!(db.sync_notice().unwrap().unwrap().contains("Jan 2027"));
+        assert_eq!(sheet.tabs.len(), 2);
     }
 
     #[test]
@@ -878,18 +975,18 @@ mod tests {
         let mut sheet = MemorySheet::tracker();
         flush_pending(&db, &mut sheet, clock().now).unwrap();
         db.queue_sheet_delete(&entry.entry_id).unwrap();
-        sheet.tab_mut("Oct 2026").unwrap().rows[2][11] = "someone-else".into();
+        sheet.tab_mut("Sanket - Oct").unwrap().rows[2][11] = "someone-else".into();
         let refused = flush_pending(&db, &mut sheet, clock().now).unwrap();
         assert!(matches!(refused[0], SyncOutcome::NeedsReview { .. }));
-        assert_eq!(sheet.tab_mut("Oct 2026").unwrap().rows.len(), 5);
+        assert_eq!(sheet.tab_mut("Sanket - Oct").unwrap().rows.len(), 5);
         assert!(db.get_entry(&entry.entry_id).unwrap().is_some());
 
         db.retry_needs_review(&entry.entry_id).unwrap();
-        sheet.tab_mut("Oct 2026").unwrap().rows[2][11] = entry.entry_id.clone();
+        sheet.tab_mut("Sanket - Oct").unwrap().rows[2][11] = entry.entry_id.clone();
         let removed = flush_pending(&db, &mut sheet, clock().now).unwrap();
         assert!(matches!(removed[0], SyncOutcome::Deleted { .. }));
         assert!(sheet
-            .tab_mut("Oct 2026")
+            .tab_mut("Sanket - Oct")
             .unwrap()
             .rows
             .iter()
@@ -903,7 +1000,7 @@ mod tests {
         let mut sheet = MemorySheet {
             template: hand_entered_template(),
             tabs: vec![Tab {
-                title: "Oct 2026".into(),
+                title: "Sanket - Oct".into(),
                 rows: vec![
                     header_row(),
                     vec!["10-01-2026".into(), "Existing".into()],
@@ -917,7 +1014,7 @@ mod tests {
             outcomes[0],
             SyncOutcome::Synced { sheet_row: 3, .. }
         ));
-        let rows = &sheet.tab_mut("Oct 2026").unwrap().rows;
+        let rows = &sheet.tab_mut("Sanket - Oct").unwrap().rows;
         assert_eq!(rows[1][1], "Existing");
         assert_eq!(rows[2][1], "Phase B Campaign");
         assert_eq!(rows[2][MINS_COLUMN_INDEX], "30");
@@ -958,7 +1055,7 @@ mod tests {
             .notice()
             .unwrap()
             .contains("Platform \"Facebook\" is not in the sheet dropdown."));
-        assert_eq!(sheet.tab_mut("Oct 2026").unwrap().rows.len(), 4);
+        assert_eq!(sheet.tab_mut("Sanket - Oct").unwrap().rows.len(), 4);
         assert!(
             db.get_entry(&entry.entry_id).unwrap().unwrap().sync_status
                 == crate::SyncStatus::NeedsReview
@@ -981,11 +1078,174 @@ mod tests {
         let mut sheet = MemorySheet::tracker();
         let outcomes = flush_pending(&db, &mut sheet, clock().now).unwrap();
         assert!(matches!(outcomes[0], SyncOutcome::Synced { .. }));
-        let row = &sheet.tab_mut("Oct 2026").unwrap().rows[2];
+        let row = &sheet.tab_mut("Sanket - Oct").unwrap().rows[2];
         assert_eq!(row[MINS_COLUMN_INDEX], "30");
         assert!(row
             .iter()
             .all(|cell| !cell.contains("Total Min") && !cell.contains("Total Hr")));
         assert!(db.sync_notice().unwrap().is_none());
+    }
+
+    fn month_template(subjects: &[&str]) -> Vec<Vec<String>> {
+        let mut rows = vec![header_row()];
+        for subject in subjects {
+            let mut row = vec![String::new(); 12];
+            row[1] = (*subject).to_string();
+            rows.push(row);
+        }
+        rows.push(vec![String::new(); 12]);
+        rows.push(vec![String::new(); 12]);
+        let mut footer = total_min_row();
+        footer[MINS_COLUMN_INDEX] = "=SUM(H2:H9)".into();
+        rows.push(footer);
+        let mut hours = vec![String::new(); 12];
+        hours[5] = "Total Hr =".into();
+        hours[MINS_COLUMN_INDEX] = "=H10/60".into();
+        rows.push(hours);
+        rows
+    }
+
+    fn save_for(name: &str, today: NaiveDate) -> (Database, Entry) {
+        let db = Database::open_in_memory().unwrap();
+        db.set_associate_name(name).unwrap();
+        let tracker = Tracker::new(
+            db.clone(),
+            FixedClock {
+                now: Utc
+                    .with_ymd_and_hms(
+                        today.year(),
+                        today.month() as u32,
+                        today.day() as u32,
+                        12,
+                        0,
+                        0,
+                    )
+                    .unwrap(),
+                today,
+            },
+        );
+        let input = TaskInput {
+            subject_line: "Phase B Campaign".into(),
+            platform: "Facebook".into(),
+            minutes: "30".into(),
+            task_type: "QA".into(),
+            notes: String::new(),
+        };
+        let crate::outcome::SaveOutcome::Saved(entries) =
+            tracker.save_tasks(&[input], false).unwrap()
+        else {
+            panic!("saved");
+        };
+        (db, entries.into_iter().next().unwrap())
+    }
+
+    #[test]
+    fn the_next_month_tab_is_created_from_this_users_previous_tab() {
+        let november = NaiveDate::from_ymd_opt(2026, 11, 2).unwrap();
+        let (db, entry) = save_for("Sanket", november);
+        let mut sheet = MemorySheet {
+            template: hand_entered_template(),
+            tabs: vec![
+                Tab {
+                    title: "Sanket - Oct".into(),
+                    rows: month_template(&["Keep me"]),
+                    hidden_entry_id: true,
+                },
+                Tab {
+                    title: "Himanshu - Oct".into(),
+                    rows: month_template(&["Himanshu only"]),
+                    hidden_entry_id: true,
+                },
+            ],
+        };
+        let sanket_before = sheet.tab_mut("Sanket - Oct").unwrap().rows.clone();
+        let himanshu_before = sheet.tab_mut("Himanshu - Oct").unwrap().rows.clone();
+        let outcomes = flush_pending(&db, &mut sheet, clock().now).unwrap();
+        assert!(matches!(outcomes[0], SyncOutcome::Synced { .. }));
+        assert_eq!(sheet.tab_mut("Sanket - Oct").unwrap().rows, sanket_before);
+        assert_eq!(
+            sheet.tab_mut("Himanshu - Oct").unwrap().rows,
+            himanshu_before
+        );
+        let created = &sheet.tab_mut("Sanket - Nov 2026").unwrap().rows;
+        assert!(created
+            .iter()
+            .all(|row| row.get(1).map(String::as_str) != Some("Keep me")));
+        assert!(created
+            .iter()
+            .any(|row| row.get(1).map(String::as_str) == Some("Phase B Campaign")));
+        assert!(created
+            .iter()
+            .any(|row| row.get(11).map(String::as_str) == Some(entry.entry_id.as_str())));
+        assert!(created
+            .iter()
+            .any(|row| row.get(MINS_COLUMN_INDEX).map(String::as_str) == Some("=SUM(H2:H3)")));
+        assert!(created
+            .iter()
+            .any(|row| row.iter().any(|cell| cell.contains("Total Min ="))));
+        assert_eq!(
+            sheet
+                .tabs
+                .iter()
+                .filter(|tab| tab.title == "Sanket - Oct")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_user_never_writes_to_another_users_tab() {
+        let (db, entry) = save_for("Himanshu", NaiveDate::from_ymd_opt(2026, 10, 19).unwrap());
+        let mut sanket_rows = month_template(&["Sanket row"]);
+        sanket_rows[1][11] = entry.entry_id.clone();
+        let mut sheet = MemorySheet {
+            template: hand_entered_template(),
+            tabs: vec![
+                Tab {
+                    title: "Sanket - Oct".into(),
+                    rows: sanket_rows,
+                    hidden_entry_id: true,
+                },
+                Tab {
+                    title: "Himanshu - Oct".into(),
+                    rows: month_template(&[]),
+                    hidden_entry_id: true,
+                },
+            ],
+        };
+        let sanket_before = sheet.tab_mut("Sanket - Oct").unwrap().rows.clone();
+        let outcomes = flush_pending(&db, &mut sheet, clock().now).unwrap();
+        assert!(matches!(outcomes[0], SyncOutcome::Synced { .. }));
+        assert_eq!(sheet.tab_mut("Sanket - Oct").unwrap().rows, sanket_before);
+        let himanshu = &sheet.tab_mut("Himanshu - Oct").unwrap().rows;
+        assert!(himanshu
+            .iter()
+            .any(|row| row.get(11).map(String::as_str) == Some(entry.entry_id.as_str())));
+        assert!(himanshu
+            .iter()
+            .all(|row| row.get(1).map(String::as_str) != Some("Sanket row")));
+    }
+
+    #[test]
+    fn a_failed_month_creation_stays_queued_and_does_not_touch_other_tabs() {
+        let november = NaiveDate::from_ymd_opt(2026, 11, 2).unwrap();
+        let (db, _) = save_for("Sanket", november);
+        let mut sheet = MemorySheet {
+            template: hand_entered_template(),
+            tabs: vec![Tab {
+                title: "Himanshu - Oct".into(),
+                rows: month_template(&["Himanshu only"]),
+                hidden_entry_id: true,
+            }],
+        };
+        let before = sheet.tab_mut("Himanshu - Oct").unwrap().rows.clone();
+        let outcomes = flush_pending(&db, &mut sheet, clock().now).unwrap();
+        assert!(matches!(outcomes[0], SyncOutcome::MissingTab { .. }));
+        assert_eq!(db.queued_count().unwrap(), 1);
+        let notice = db.sync_notice().unwrap().unwrap();
+        assert!(notice.contains("Sanket - Nov 2026"));
+        assert!(notice.contains("could not be created"));
+        assert_eq!(sheet.tabs.len(), 1);
+        assert_eq!(sheet.tab_mut("Himanshu - Oct").unwrap().rows, before);
     }
 }

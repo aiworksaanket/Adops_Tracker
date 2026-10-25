@@ -4,8 +4,8 @@
 //! Each task's time is written in the Mins column. Total Min and Total Hr are
 //! footer labels, not columns. Sheet writes insert after the last data row,
 //! above a `Total Min =` footer label. Date and
-//! Completed Date are MM-DD-YYYY and equal. The month tab is `Mon YYYY`,
-//! for example `Oct 2026`. The Entry ID goes in hidden column L.
+//! Completed Date are MM-DD-YYYY and equal. Each associate has their own tab,
+//! for example `Sanket - Oct` or `Sanket - Nov 2026`. The Entry ID goes in hidden column L.
 
 #![deny(unsafe_code)]
 
@@ -32,7 +32,8 @@ mod scenarios;
 
 pub use auth::{
     spreadsheet_id_from_link, system_secret_store, Credentials, KeyStatus, SecretKey, SecretStore,
-    SetupGap, SyncReadiness, SystemSecretStore, SHEET_SHARE_INSTRUCTIONS,
+    SetupGap, SyncReadiness, SystemSecretStore, DEFAULT_SERVICE_ACCOUNT_EMAIL, DEFAULT_SHEET_LINK,
+    SHEET_SHARE_INSTRUCTIONS,
 };
 pub use backoff::delay_for_retry_count;
 pub use clipboard::{parse_clipboard, ParsedClipboard};
@@ -50,10 +51,12 @@ pub use model::{Entry, Platform, PreEdit, SyncStatus, TaskType, COMPLETED_STATUS
 pub use outcome::{EditOutcome, SaveOutcome};
 pub use paths::AppPaths;
 pub use sheet::{
-    canonical_associate, data_row_above_footer, find_footer_row, format_sheet_date, insert_index,
-    is_exact_month_tab, match_dropdown_option, month_tab_name, sheets_date_serial, tracker_dates,
-    RowTemplate, SheetCell, TrackerDates, ENTRY_ID_COLUMN, ENTRY_ID_HEADER, MINS_COLUMN_INDEX,
-    MINS_HEADER, TEST_SPREADSHEET_ID,
+    associate_label, canonical_associate, data_row_above_footer, find_associate_tab,
+    find_footer_row, format_sheet_date, insert_index, is_associate_month_tab, is_exact_month_tab,
+    match_dropdown_option, month_abbrev, month_clear_plan, month_tab_name, new_month_tab_name,
+    previous_month, sheets_date_serial, tracker_dates, MonthClear, RowTemplate, SheetCell,
+    TrackerDates, ENTRY_ID_COLUMN, ENTRY_ID_HEADER, MINS_COLUMN_INDEX, MINS_HEADER,
+    TEST_SPREADSHEET_ID,
 };
 pub use sync::{dismiss_retired_footer_notice, flush_pending, SheetPort, SyncOutcome};
 pub use tracker::{App, DaySummary, HistoryDay, Removal, Tracker};

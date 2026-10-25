@@ -7,7 +7,8 @@ use zeroize::Zeroizing;
 use crate::auth::SHEET_SHARE_INSTRUCTIONS;
 use crate::error::Error;
 use crate::sheet::{
-    is_exact_month_tab, RowTemplate, SheetCell, ENTRY_ID_HEADER, TEST_SPREADSHEET_ID,
+    is_associate_month_tab, month_clear_plan, RowTemplate, SheetCell, ENTRY_ID_HEADER,
+    TEST_SPREADSHEET_ID,
 };
 use crate::sync::SheetPort;
 
@@ -271,6 +272,77 @@ impl GoogleSheet {
         let body = response.text().unwrap_or_default();
         Err(safe_google_error(status, &body))
     }
+
+    fn clear_copied_rows(&mut self, title: &str) -> Result<(), Error> {
+        let rows = self.values(&format!("{title}!A:L"))?;
+        let plan = month_clear_plan(&rows)?;
+        let sheet_id = self.sheet_id(title)?;
+        let mut requests = Vec::new();
+        if plan.delete_end > plan.delete_start {
+            let start = i64::try_from(plan.delete_start).map_err(|_| Error::InvalidSheetRow)?;
+            let end = i64::try_from(plan.delete_end).map_err(|_| Error::InvalidSheetRow)?;
+            requests.push(json!({
+                "deleteDimension": {
+                    "range": {
+                        "sheetId": sheet_id,
+                        "dimension": "ROWS",
+                        "startIndex": start,
+                        "endIndex": end
+                    }
+                }
+            }));
+        }
+        if plan.blank_insert_count > 0 {
+            let start = i64::try_from(plan.blank_insert_at).map_err(|_| Error::InvalidSheetRow)?;
+            let count =
+                i64::try_from(plan.blank_insert_count).map_err(|_| Error::InvalidSheetRow)?;
+            requests.push(json!({
+                "insertDimension": {
+                    "range": {
+                        "sheetId": sheet_id,
+                        "dimension": "ROWS",
+                        "startIndex": start,
+                        "endIndex": start + count
+                    },
+                    "inheritFromBefore": false
+                }
+            }));
+        }
+        if !requests.is_empty() {
+            self.batch(json!({ "requests": requests }))?;
+        }
+        self.write_formula(title, plan.sum_row, &plan.sum_formula)?;
+        if let (Some(row), Some(formula)) = (plan.hour_row, plan.hour_formula.as_deref()) {
+            self.write_formula(title, row, formula)?;
+        }
+        Ok(())
+    }
+
+    fn write_formula(&mut self, title: &str, row_number: i64, formula: &str) -> Result<(), Error> {
+        let range = quoted(&format!("{title}!H{row_number}"));
+        let token = self.token()?.to_string();
+        let response = self
+            .http
+            .put(format!(
+                "https://sheets.googleapis.com/v4/spreadsheets/{}/values/{}?valueInputOption=USER_ENTERED",
+                self.spreadsheet_id,
+                urlencoding::encode(&range)
+            ))
+            .bearer_auth(token)
+            .json(&json!({
+                "range": range,
+                "majorDimension": "ROWS",
+                "values": [[formula]]
+            }))
+            .send()
+            .map_err(|_| Error::Sheet("The sheet update did not complete.".into()))?;
+        let status = response.status().as_u16();
+        if status == 200 {
+            return Ok(());
+        }
+        let body = response.text().unwrap_or_default();
+        Err(safe_google_error(status, &body))
+    }
 }
 
 impl SheetPort for GoogleSheet {
@@ -418,7 +490,10 @@ impl SheetPort for GoogleSheet {
     fn associate_values(&mut self) -> Result<Vec<String>, Error> {
         let titles = self.tab_titles()?;
         let mut names = Vec::new();
-        for title in titles.into_iter().filter(|title| is_exact_month_tab(title)) {
+        for title in titles
+            .into_iter()
+            .filter(|title| is_associate_month_tab(title))
+        {
             for row in self.values(&format!("{title}!D:D"))? {
                 if let Some(name) = row.into_iter().next() {
                     names.push(name);
@@ -427,6 +502,33 @@ impl SheetPort for GoogleSheet {
         }
         Ok(names)
     }
+
+    fn duplicate_month_tab(&mut self, source_title: &str, new_title: &str) -> Result<(), Error> {
+        let titles = self.tab_titles()?;
+        if titles.iter().any(|title| title == new_title) {
+            return Ok(());
+        }
+        let source_id = self.sheet_id(source_title)?;
+        if let Err(error) = self.batch(duplicate_sheet_body(source_id, new_title)) {
+            let titles = self.tab_titles()?;
+            if titles.iter().any(|title| title == new_title) {
+                return Ok(());
+            }
+            return Err(error);
+        }
+        self.clear_copied_rows(new_title)
+    }
+}
+
+fn duplicate_sheet_body(source_sheet_id: i64, new_title: &str) -> serde_json::Value {
+    json!({
+        "requests": [{
+            "duplicateSheet": {
+                "sourceSheetId": source_sheet_id,
+                "newSheetName": new_title
+            }
+        }]
+    })
 }
 
 fn insert_requests(sheet_id: i64, start: i64) -> Vec<serde_json::Value> {

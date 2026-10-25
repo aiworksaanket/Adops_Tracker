@@ -10,7 +10,10 @@ mod dpapi;
 mod keychain;
 
 pub use key::{spreadsheet_id_from_link, SecretKey};
-pub use manager::{Credentials, SetupGap, SyncReadiness, SHEET_SHARE_INSTRUCTIONS};
+pub use manager::{
+    Credentials, SetupGap, SyncReadiness, DEFAULT_SERVICE_ACCOUNT_EMAIL, DEFAULT_SHEET_LINK,
+    SHEET_SHARE_INSTRUCTIONS,
+};
 pub use store::{KeyStatus, SecretStore};
 
 #[cfg(test)]

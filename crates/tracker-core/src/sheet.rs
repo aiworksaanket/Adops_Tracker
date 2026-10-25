@@ -77,13 +77,177 @@ const MONTHS: [&str; 12] = [
 /// The only spreadsheet the app may write until told to switch.
 pub const TEST_SPREADSHEET_ID: &str = "1aMmpasd-bkrd7Clrtd5hHcbTkIqnOcDj1QY_N0p5PTI";
 
-/// Worksheet title for the work day's month, such as `Oct 2026`. The app never creates this tab.
+/// Month and year label, such as `Oct 2026`. Associate tabs use this after the name.
 pub fn month_tab_name(work_date: NaiveDate) -> String {
+    format!("{} {}", month_abbrev(work_date), work_date.year())
+}
+
+pub fn month_abbrev(work_date: NaiveDate) -> &'static str {
+    MONTHS[work_date.month() as usize - 1]
+}
+
+/// The calendar month before `work_date`.
+pub fn previous_month(work_date: NaiveDate) -> NaiveDate {
+    let first = NaiveDate::from_ymd_opt(work_date.year(), work_date.month(), 1)
+        .expect("the first day of a month");
+    first
+        .pred_opt()
+        .expect("the day before the first of the month")
+}
+
+/// A year-less tab such as `Sanket - Oct` is the 2026 tab. Later years use the year.
+pub const SHORT_TAB_YEAR: i32 = 2026;
+
+/// Title for a tab this app creates: `Sanket - Nov 2026`.
+pub fn new_month_tab_name(associate: &str, work_date: NaiveDate) -> String {
     format!(
-        "{} {}",
-        MONTHS[work_date.month() as usize - 1],
+        "{} - {} {}",
+        associate.trim(),
+        month_abbrev(work_date),
         work_date.year()
     )
+}
+
+/// The sheet's own title for this associate and work month, if one exists.
+///
+/// Matching ignores case and extra spaces. A year-qualified title wins over
+/// `Name - Mon`. The year-less form matches 2026 only, so next October does
+/// not reuse `Sanket - Oct`.
+pub fn find_associate_tab<'a>(
+    titles: &'a [String],
+    associate: &str,
+    work_date: NaiveDate,
+) -> Option<&'a str> {
+    let name = collapse_spaces(associate);
+    if name.is_empty() {
+        return None;
+    }
+    let month = month_abbrev(work_date).to_ascii_lowercase();
+    let long = format!("{name} - {month} {}", work_date.year());
+    let short = format!("{name} - {month}");
+    let mut short_hit = None;
+    for title in titles {
+        let folded = collapse_spaces(title);
+        if folded == long {
+            return Some(title.as_str());
+        }
+        if work_date.year() == SHORT_TAB_YEAR && folded == short {
+            short_hit = Some(title.as_str());
+        }
+    }
+    short_hit
+}
+
+/// True for `Name - Mon` or `Name - Mon YYYY`. `Tier - 1 (Oct 2026)` is not one.
+pub fn is_associate_month_tab(title: &str) -> bool {
+    let folded = collapse_spaces(title);
+    let Some((name, rest)) = folded.split_once(" - ") else {
+        return false;
+    };
+    if name.is_empty() {
+        return false;
+    }
+    let mut parts = rest.split(' ');
+    let Some(month) = parts.next() else {
+        return false;
+    };
+    let year = parts.next();
+    if parts.next().is_some() || !MONTHS.iter().any(|item| item.eq_ignore_ascii_case(month)) {
+        return false;
+    }
+    match year {
+        None => true,
+        Some(year) => year.len() == 4 && year.chars().all(|character| character.is_ascii_digit()),
+    }
+}
+
+/// Associate text as written in the tab title, before ` - `.
+pub fn associate_label(title: &str) -> Option<&str> {
+    let trimmed = title.trim();
+    let (name, rest) = trimmed.split_once(" - ")?;
+    let name = name.trim();
+    if name.is_empty() || !is_associate_month_tab(title) {
+        return None;
+    }
+    let _ = rest;
+    Some(name)
+}
+
+fn collapse_spaces(value: &str) -> String {
+    let mut collapsed = String::new();
+    let mut pending_space = false;
+    for character in value.trim().chars() {
+        if character.is_whitespace() {
+            if !collapsed.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            collapsed.push(' ');
+            pending_space = false;
+        }
+        collapsed.push(character.to_ascii_lowercase());
+    }
+    collapsed
+}
+
+/// How to turn a duplicated month tab back into an empty template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonthClear {
+    pub delete_start: usize,
+    pub delete_end: usize,
+    pub blank_insert_at: usize,
+    pub blank_insert_count: usize,
+    pub sum_row: i64,
+    pub sum_formula: String,
+    pub hour_row: Option<i64>,
+    pub hour_formula: Option<String>,
+}
+
+/// Drop copied task rows. Keep the header, two blank rows, and the footer.
+/// The SUM covers those two blank rows. The hour formula points at the SUM cell.
+pub fn month_clear_plan(rows: &[Vec<String>]) -> Result<MonthClear, Error> {
+    let footer = find_footer_row(rows)
+        .ok_or_else(|| Error::Sheet("The previous month tab has no footer to copy.".into()))?;
+    let footer_index = usize::try_from(footer - 1).map_err(|_| Error::InvalidSheetRow)?;
+    if footer_index == 0 {
+        return Err(Error::InvalidSheetRow);
+    }
+    let mut keep_from = footer_index;
+    let mut blanks = 0usize;
+    while keep_from > 1 && blanks < 2 && row_is_blank(&rows[keep_from - 1]) {
+        keep_from -= 1;
+        blanks += 1;
+    }
+    let delete_end = keep_from;
+    let removed = delete_end.saturating_sub(1);
+    let footer_after_delete = footer_index - removed;
+    let blank_insert_count = 2 - blanks;
+    let footer_final = footer_after_delete + blank_insert_count;
+    let sum_row = i64::try_from(footer_final + 1).map_err(|_| Error::InvalidSheetRow)?;
+    let last_blank_row = i64::try_from(footer_final).map_err(|_| Error::InvalidSheetRow)?;
+    let hour_index = footer_index + 1;
+    let had_hour = rows
+        .get(hour_index)
+        .is_some_and(|row| row.iter().any(|cell| cell.trim().contains("Total Hr =")));
+    let hour_final = footer_final + 1;
+    let hour_row = if had_hour {
+        Some(i64::try_from(hour_final + 1).map_err(|_| Error::InvalidSheetRow)?)
+    } else {
+        None
+    };
+    let hour_formula = hour_row.map(|_| format!("=H{sum_row}/60"));
+    Ok(MonthClear {
+        delete_start: 1,
+        delete_end,
+        blank_insert_at: footer_after_delete,
+        blank_insert_count,
+        sum_row,
+        sum_formula: format!("=SUM(H2:H{last_blank_row})"),
+        hour_row,
+        hour_formula,
+    })
 }
 
 /// True only for an exact `Mon YYYY` title. `Tier - 1 (Oct 2026)` is not a month tab.
@@ -296,5 +460,62 @@ mod tests {
         let rows = vec![vec!["Total Min".to_string(), "Total Hr".to_string()]];
         assert!(find_footer_row(&rows).is_none());
         assert_eq!(insert_index(&rows), 1);
+    }
+
+    #[test]
+    fn tab_lookup_uses_the_associates_own_title_and_both_name_forms() {
+        let titles = vec![
+            "Sanket - Oct".to_string(),
+            "  himanshu  -  oct ".to_string(),
+            "Virendra - Nov 2026".to_string(),
+            "Tier - 1 (Oct 2026)".to_string(),
+            "Sanket - Oct 2026".to_string(),
+        ];
+        let october = NaiveDate::from_ymd_opt(2026, 10, 25).unwrap();
+        let november = NaiveDate::from_ymd_opt(2026, 11, 2).unwrap();
+        let next_october = NaiveDate::from_ymd_opt(2027, 10, 1).unwrap();
+        assert_eq!(
+            find_associate_tab(&titles, "Sanket ", october),
+            Some("Sanket - Oct 2026")
+        );
+        assert_eq!(
+            find_associate_tab(&titles, "Himanshu", october),
+            Some("  himanshu  -  oct ")
+        );
+        assert_eq!(
+            find_associate_tab(&titles, "Virendra", november),
+            Some("Virendra - Nov 2026")
+        );
+        assert_eq!(find_associate_tab(&titles, "Sanket", next_october), None);
+        assert_eq!(find_associate_tab(&titles, "Himanshu", november), None);
+        assert!(!is_associate_month_tab("Tier - 1 (Oct 2026)"));
+        assert!(is_associate_month_tab("Sanket - Oct"));
+        assert_eq!(associate_label("Sanket - Oct"), Some("Sanket"));
+        assert_eq!(new_month_tab_name("Sanket", november), "Sanket - Nov 2026");
+    }
+
+    #[test]
+    fn clearing_a_copied_month_keeps_two_blank_rows_and_resets_the_sum() {
+        let mut footer = vec![String::new(); 12];
+        footer[5] = "Total Min =".into();
+        footer[7] = "=SUM(H2:H11)".into();
+        let mut hours = vec![String::new(); 12];
+        hours[5] = "Total Hr =".into();
+        hours[7] = "=H12/60".into();
+        let rows = vec![
+            vec!["Date".into()],
+            vec!["old task".into()],
+            vec!["another".into()],
+            vec![String::new(); 12],
+            vec![String::new(); 12],
+            footer,
+            hours,
+        ];
+        let plan = month_clear_plan(&rows).unwrap();
+        assert_eq!(plan.delete_start, 1);
+        assert_eq!(plan.delete_end, 3);
+        assert_eq!(plan.blank_insert_count, 0);
+        assert_eq!(plan.sum_formula, "=SUM(H2:H3)");
+        assert_eq!(plan.hour_formula.as_deref(), Some("=H4/60"));
     }
 }

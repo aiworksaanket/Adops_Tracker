@@ -19,7 +19,7 @@ These replace the earlier open items they name.
 
 | # | Decision |
 | --- | --- |
-| D1 | Month tab. Write to the worksheet named with the 3-letter English month and the 4-digit year of the work day, for example `Sep 2026` and `Oct 2026`. Use `Sep`, not `Sept`. The 6:00 AM local cutoff decides the work day, so a 1:00 AM entry uses the previous day's month. Trim surrounding whitespace on the tab title, then match that exact text, case-sensitive. A tab that only contains the month, such as `Tier - 1 (Oct 2026)`, is not a match. If the exact tab is missing, leave the row queued and show a warning that names the missing tab. Never create a tab. |
+| D1 | Associate month tab. Write only to the tab for the associate saved in Settings and the work day's month. Himanshu's app never writes Himanshu's rows onto Sanket's tab. The 6:00 AM local cutoff decides the work day. Match the tab by ignoring case and extra spaces, then write to the title exactly as the sheet names it. Two forms count: `Sanket - Oct` and `Sanket - Nov 2026`. A year-less title is the 2026 tab for that month, so October 2027 does not reuse `Sanket - Oct`. A tab that only contains the month, such as `Tier - 1 (Oct 2026)`, is not a match. When this user's tab for the work month is missing, create it by duplicating this user's previous month tab, then clear the copied task rows. Keep the header, column widths, formatting, dropdowns, hidden Entry ID column, two blank rows, and the existing Total Min / Total Hr footer. Reset the SUM to those two blank rows. If that copy fails, leave the entry queued and name the tab that could not be created. Never delete or rename an existing tab. Each install creates only its own associate's tab. |
 | D2 | Entry ID. Store it in the first empty column after Notes, column L, and hide that column. Do not move or insert anything into the existing 11 columns. |
 | D3 | Dates. Write Date and Completed Date as MM-DD-YYYY, matching the live tracker. |
 | D4 | Completed Date. When a row is created, set Completed Date to the same value as Date. Never leave it blank. Date is not an editable field. If a stored work date is ever changed, update Completed Date to that same value in the same sheet write. |
@@ -28,7 +28,7 @@ These replace the earlier open items they name.
 | D7 | Associate whitespace. Trim spaces when the name is saved and when it is written to the sheet. Duplicate checks and daily totals compare trimmed names without case, so `Sanket ` and `Sanket` are the same person. |
 | D8 | History. The menu-bar icon opens History beside Settings. It lists this app's entries grouped by work day, newest day first, and in save order within the day. Each entry shows Queued, Synced, or Needs review. Editable fields are Subject Line, Platform, Task Type, Minutes, Notes, and Date. A picked date is the work date; Completed Date is set to the same value. The 6:00 AM cutoff applies to new entries, not to a date chosen in History. |
 | D9 | End-of-day email. Generate it from the menu-bar icon and from History for the current work day, using the 6:00 AM cutoff. Do not send it. Platform headings use the stored Platform value. QA, Trafficking, and Preview Link QA keep their fixed headings. Every other task type goes in one Additional Tasks section, one line per task, with no further categories. |
-| D10 | Installers. Windows 10 and 11, 64-bit. macOS 12 Monterey or later, Apple Silicon and Intel. Builds are unsigned. The Mac disk image is built on a Mac. The Windows NSIS installer and MSI are built by GitHub Actions on `windows-latest`. No signing certificate and no service account key are in the workflow or the installer. A clean launch opens Settings until the associate name, service account email, sheet link, and key are all saved. |
+| D10 | Installers. Windows 10 and 11, 64-bit. macOS 12 Monterey or later, Apple Silicon and Intel. Builds are unsigned. The Mac disk image is built on a Mac. The Windows NSIS installer and MSI are built by GitHub Actions on `windows-latest`. No signing certificate and no service account key are in the workflow or the installer. The test sheet link and the service account email are built in as editable defaults. A clean launch opens Settings until the associate name and the key are saved. |
 | Earlier | The app shell is Tauri, with Rust application logic in one codebase. The work day changes at 6:00 AM local time. Each task's time is written in the Mins column. Total Min and Total Hr are not columns. New sheet rows are inserted after the last non-empty row and above a `Total Min =` footer label, when that label exists. A sheet without that label still receives the row. Development writes use the test sheet only, until an explicit switch to the live tracker. |
 
 Test sheet, and the only sheet the app may write to until told otherwise:
@@ -68,7 +68,7 @@ A save writes the tasks to local SQLite first. The panel closes after that local
 - A web administration dashboard.
 - Advanced reporting beyond the daily total and the History view.
 - Separate headings or categories inside Additional Tasks.
-- Creating month tabs.
+- Creating a month tab for a different associate.
 - A login or sign-up flow.
 - Packing the service account key into the app.
 
@@ -173,7 +173,7 @@ The work day is the computer's local calendar date. Before 6:00 AM local time, t
 
 The associate name is not shown on the quick-entry panel. Settings stores it. A blank or whitespace-only name is missing. On first run, Settings opens before the first save. New entries copy the saved name.
 
-Saving a name trims spaces, then checks column D on worksheets whose titles are exact month tabs (`Sep 2026`, not `Tier - 1 (Oct 2026)`). The header `Associate` is ignored. Comparison is trimmed and case-insensitive.
+Saving a name trims spaces, then checks it against the Associate dropdown on the sheet. The saved spelling is the dropdown option, including a trailing space when the option has one. The name is saved only when a tab for that person exists for the current work month, or for the previous month so the next tab can be copied. Example: `Himanshu` matches the dropdown and the tab `Himanshu - Oct`. A name that is not in the dropdown, or that has no such tab, is not saved.
 
 - A match saves the sheet's spelling. Prefer an exact trimmed spelling when one exists; otherwise use the most common spelling among the matches. Show `Matched existing associate: <name>` with that spelling.
 - No match shows `This name is not in the sheet yet`. The user can confirm that trimmed name or go back and fix it. Nothing is saved until they confirm.
@@ -247,7 +247,7 @@ Column order:
 | K | Notes | Yes, or blank |
 | L | Entry ID | Hidden helper |
 
-There is no Total Min column and no Total Hr column. Column H, headed `Mins`, is the only place a task's time is stored. A save writes that number into the new row's Mins cell. An edit of that task updates the same cell. `Total Min =` and `Total Hr =` are labels on a footer row, usually in column F, with formulas in the Mins column that add those task times. The app never writes `Total Min` or `Total Hr`, and it never shows an alert about those labels.
+There is no Total Min column and no Total Hr column. Column H, headed `Mins`, is the only place a task's time is stored. A save writes that number into the new row's Mins cell. An edit of that task updates the same cell. `Total Min =` and `Total Hr =` are labels on a footer row, usually in column F, with formulas in the Mins column that add those task times. A normal save never types those labels and never shows an alert when they are missing. Creating next month's tab is the exception: the duplicated footer stays, and the app resets the SUM and the hour formula so they cover the two blank rows.
 
 Row 2 of a month tab is the hand-entered pattern. A new row copies that row's formatting and dropdown validation, then the values are written with `USER_ENTERED`. Date and Completed Date use the same storage as row 2: a real date serial with number format `mm-dd-yyyy` when row 2 is a date, or plain text when row 2 is text. Mins is a number. Number of Ads and Format stay blank. Status, Associate, Platform, and Task Type are written as the exact dropdown option. Matching ignores case and surrounding spaces, then keeps the sheet's spelling, including a trailing space. A value that is not in that column's list is not written. The entry is marked Needs review and the alert names the value. The Platform, Task Type, and associate lists in the app come from those dropdowns and are read again when Settings saves the connection or the key.
 
@@ -259,7 +259,7 @@ Append to the user's own sheet. Do not replace existing rows. Until an explicit 
 
 ### 9.1 Month tab
 
-Select the worksheet named for the work day's month, using D1. Example: 19 October 2026 uses `Oct 2026`. A 1:00 AM entry on 1 November 2026 uses `Oct 2026`. If that exact tab is missing, do not create one and do not write to a different tab that merely contains the month. Keep the entry Queued and show a warning that names the missing tab.
+Select this associate's worksheet for the work day's month, using D1. Example: Sanket on 19 October 2026 uses `Sanket - Oct`. A 1:00 AM entry on 1 November 2026 still uses October. Sanket on 2 November 2026 uses `Sanket - Nov 2026`, created by copying `Sanket - Oct` when that November tab is not there yet. Duplicate checks look only at this associate's tabs. A missing previous month leaves the entry Queued and names the tab that was not created. The app does not write to another associate's tab and does not delete or rename any tab.
 
 A History date change that belongs on another month tab moves the row. The old row stays until the destination tab exists. The move re-reads the old row and continues only when its Entry ID matches and the pre-edit Subject Line, Platform, Task Type, and Minutes still match. It then deletes that row and inserts the entry above the destination footer. If the new write does not finish, the entry stays queued and the next attempt inserts it on the destination tab. A failed check deletes nothing and marks the entry Needs review.
 
@@ -364,11 +364,11 @@ Needs review has a Retry action. Retry queues the entry for the same row check. 
 
 ## 12. Authentication
 
-There is no login or sign-up. Settings, opened from the menu-bar icon, holds the associate name, the service account email, the Google Sheet link, and the one-time key paste. Any Google account works. Do not require `@gmail.com`. The associate name is a normal SQLite setting. The key is the only value that goes into the Keychain or DPAPI.
+There is no login or sign-up. Settings, opened from the menu-bar icon, holds the associate name, the service account email, the Google Sheet link, and the one-time key paste. The test sheet link and `searchtest@searchtest-511520.iam.gserviceaccount.com` are the defaults. Both can be edited. Any Google account works. Do not require `@gmail.com`. The associate name is a normal SQLite setting. The key is the only value that goes into the Keychain or DPAPI. The key is never bundled in the app, the installer, or the repo.
 
 The key JSON is requested once, encrypted, and not requested again unless it is missing or cannot be decrypted.
 
-On a clean machine, the first launch opens Settings and keeps opening it on later launches until four values are saved: the associate name, the service account email, the sheet link, and the key. After those are saved, the app stays hidden until Shift+Z or the menu bar. Until an explicit switch, the sheet link must be the test sheet.
+On a clean machine, the first launch opens Settings and keeps opening it until the associate name and the key are saved. The email and the test sheet link are already filled in. After those are saved, the app stays hidden until Shift+Z or the menu bar. Until an explicit switch, the sheet link must be the test sheet.
 
 - Windows: DPAPI current-user (`CryptProtectData` without the local-machine flag). The blob is stored under `%APPDATA%\AdOpsTracker\`.
 - macOS: the user's login Keychain, as an item owned by the app.
@@ -413,7 +413,7 @@ Opening the panel, saving, History, editing, and EOD generation work offline.
 - New rows land after the last data row and above a `Total Min =` footer label when the sheet already has one. A sheet without that label still receives the row. The app does not write `Total Min` or `Total Hr`, and it does not show an alert about them. Each task's time is in the Mins column, and an edit updates that cell.
 - A new row copies row 2's formatting and dropdowns. Dates match row 2's type. Mins is a number. Dropdown values use the sheet's exact spelling. A value missing from the dropdown is not written and the entry shows Needs review, naming that value.
 - Platform, Task Type, and the associate check use the sheet dropdowns, read again when Settings connects.
-- Rows go to the month tab from D1. A missing tab leaves the entry Queued and shows a warning.
+- Rows go to this associate's month tab from D1. A tab that cannot be created leaves the entry Queued and names that tab. Another associate's tab is never written.
 - Date and Completed Date are MM-DD-YYYY and equal.
 - The Entry ID is in hidden column L and the original 11 columns are intact.
 
