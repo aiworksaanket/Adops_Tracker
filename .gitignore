@@ -11,3 +11,6 @@ dist
 *.dpapi
 **/*service-account*.json
 **/*credentials*.json
+service-account*.json
+*-[0-9a-f]*.json
+.adops-test/

@@ -1,4 +1,6 @@
 mod commands;
+#[cfg(debug_assertions)]
+mod dev_config;
 mod state;
 mod sync_worker;
 
@@ -24,6 +26,8 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             let opened = AppState::open()?;
+            #[cfg(debug_assertions)]
+            dev_config::apply_if_settings_empty(&opened);
             let needs_setup = setup_incomplete(&opened);
             app.manage(opened);
 
@@ -101,7 +105,11 @@ fn setup_incomplete(state: &AppState) -> bool {
     };
     launch_needs_settings(
         state.tracker.associate_name().ok().flatten().as_deref(),
-        credentials.service_account_email().ok().flatten().as_deref(),
+        credentials
+            .service_account_email()
+            .ok()
+            .flatten()
+            .as_deref(),
         credentials.sheet_link().ok().flatten().as_deref(),
         credentials.key_status().ok() == Some(KeyStatus::Available),
     )
