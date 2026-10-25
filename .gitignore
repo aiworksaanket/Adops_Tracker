@@ -1,0 +1,13 @@
+/target
+src-tauri/target
+src-tauri/gen
+node_modules
+dist
+**/*.rs.bk
+.DS_Store
+*.db
+*.db-wal
+*.db-shm
+*.dpapi
+**/*service-account*.json
+**/*credentials*.json

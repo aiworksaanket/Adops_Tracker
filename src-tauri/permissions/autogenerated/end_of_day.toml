@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-end-of-day"
+description = "Enables the end_of_day command without any pre-configured scope."
+commands.allow = ["end_of_day"]
+
+[[permission]]
+identifier = "deny-end-of-day"
+description = "Denies the end_of_day command without any pre-configured scope."
+commands.deny = ["end_of_day"]

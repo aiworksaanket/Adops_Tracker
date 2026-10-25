@@ -1,0 +1,24 @@
+{
+  "identifier": "default",
+  "description": "Quick-entry panel",
+  "windows": ["panel"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-hide",
+    "core:window:allow-show",
+    "core:window:allow-set-focus",
+    "core:event:default",
+    "allow-session",
+    "allow-save-tasks",
+    "allow-hide-panel",
+    "allow-save-associate",
+    "allow-save-connection",
+    "allow-store-key",
+    "allow-history",
+    "allow-save-edit",
+    "allow-delete-entry",
+    "allow-retry-entry",
+    "allow-end-of-day",
+    "allow-copy-text"
+  ]
+}

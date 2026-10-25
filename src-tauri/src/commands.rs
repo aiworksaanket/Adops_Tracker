@@ -1,0 +1,571 @@
+use serde::Serialize;
+use tauri::{AppHandle, Manager, State};
+use tauri_plugin_clipboard_manager::ClipboardExt;
+use tracker_core::{
+    canonical_associate, format_sheet_date, Clock, DailyLimitOutcome, EditInput, Error, Field,
+    GoogleSheet, LimitBand, Removal, SaveOutcome, SheetPort, SystemClock, TaskInput,
+    DAILY_TARGET_MINUTES, DAILY_WARNING_MINUTES, TEST_SPREADSHEET_ID,
+};
+use zeroize::Zeroize;
+
+use crate::state::AppState;
+
+#[derive(serde::Deserialize)]
+pub struct TaskPayload {
+    subject_line: String,
+    platform: String,
+    minutes: String,
+    task_type: String,
+    notes: String,
+}
+
+#[derive(Serialize)]
+pub struct EntryDto {
+    entry_id: String,
+    subject_line: String,
+    minutes: u32,
+    sync_status: String,
+}
+
+#[derive(Serialize)]
+pub struct SessionDto {
+    associate: Option<String>,
+    work_date: String,
+    total_minutes: i64,
+    remaining_minutes: i64,
+    overage_minutes: i64,
+    band: &'static str,
+    warning_minutes: i64,
+    target_minutes: i64,
+    platforms: Vec<&'static str>,
+    task_types: Vec<&'static str>,
+    entries: Vec<EntryDto>,
+    notice: Option<String>,
+    email: Option<String>,
+    sheet_link: Option<String>,
+    key_saved: bool,
+    share_instructions: &'static str,
+}
+
+#[derive(Serialize)]
+pub struct LimitDto {
+    current_total: i64,
+    new_minutes: i64,
+    projected_total: i64,
+    remaining_minutes: i64,
+    overage_minutes: i64,
+    headline: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+pub struct FieldErrorDto {
+    task_index: usize,
+    field: &'static str,
+    message: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SaveResponse {
+    Saved,
+    NeedsConfirmation { limit: LimitDto },
+    Blocked { limit: LimitDto },
+    Invalid { errors: Vec<FieldErrorDto> },
+    MissingAssociate { message: String },
+    Failed { message: String },
+}
+
+#[tauri::command]
+pub fn session(state: State<'_, AppState>) -> SessionDto {
+    let tracker = &state.tracker;
+    let work_date = SystemClock.work_date();
+    let associate = tracker.associate_name().ok().flatten();
+    let summary = associate
+        .as_ref()
+        .and_then(|_| tracker.day_summary(work_date).ok())
+        .unwrap_or(tracker_core::DaySummary {
+            total_minutes: 0,
+            band: LimitBand::Normal,
+            remaining_minutes: DAILY_TARGET_MINUTES,
+            overage_minutes: 0,
+        });
+    let entries = tracker
+        .history(work_date)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entry| EntryDto {
+            entry_id: entry.entry_id,
+            subject_line: entry.subject_line,
+            minutes: entry.minutes,
+            sync_status: entry.sync_status.as_str().to_string(),
+        })
+        .collect();
+    let (email, sheet_link, key_saved) = connection_snapshot(&state);
+    let notice = tracker.database().sync_notice().ok().flatten().or_else(|| {
+        if email.is_none() || sheet_link.is_none() || !key_saved {
+            Some(
+                "Sync has not started. Add the service account email, the test sheet link, and the key in Settings."
+                    .into(),
+            )
+        } else {
+            None
+        }
+    });
+    SessionDto {
+        associate,
+        work_date: format_sheet_date(work_date),
+        total_minutes: summary.total_minutes,
+        remaining_minutes: summary.remaining_minutes,
+        overage_minutes: summary.overage_minutes,
+        band: band_name(summary.band),
+        warning_minutes: DAILY_WARNING_MINUTES,
+        target_minutes: DAILY_TARGET_MINUTES,
+        platforms: tracker_core::Platform::all()
+            .iter()
+            .map(|item| item.as_str())
+            .collect(),
+        task_types: tracker_core::TaskType::all()
+            .iter()
+            .map(|item| item.as_str())
+            .collect(),
+        entries,
+        notice,
+        email,
+        sheet_link,
+        key_saved,
+        share_instructions: tracker_core::SHEET_SHARE_INSTRUCTIONS,
+    }
+}
+
+#[tauri::command]
+pub fn save_tasks(
+    state: State<'_, AppState>,
+    tasks: Vec<TaskPayload>,
+    acknowledge_daily_warning: bool,
+) -> SaveResponse {
+    let tracker = &state.tracker;
+    let inputs: Vec<TaskInput> = tasks
+        .into_iter()
+        .map(|task| TaskInput {
+            subject_line: task.subject_line,
+            platform: task.platform,
+            minutes: task.minutes,
+            task_type: task.task_type,
+            notes: task.notes,
+        })
+        .collect();
+    match tracker.save_tasks(&inputs, acknowledge_daily_warning) {
+        Ok(SaveOutcome::Saved(_)) => SaveResponse::Saved,
+        Ok(SaveOutcome::NeedsConfirmation(limit)) => SaveResponse::NeedsConfirmation {
+            limit: limit_dto(limit),
+        },
+        Ok(SaveOutcome::Blocked(limit)) => SaveResponse::Blocked {
+            limit: limit_dto(limit),
+        },
+        Err(Error::Validation(failure)) => SaveResponse::Invalid {
+            errors: failure
+                .errors
+                .into_iter()
+                .map(|error| FieldErrorDto {
+                    task_index: error.task_index,
+                    field: field_name(error.field),
+                    message: error.message,
+                })
+                .collect(),
+        },
+        Err(Error::MissingAssociate) => SaveResponse::MissingAssociate {
+            message: Error::MissingAssociate.to_string(),
+        },
+        Err(error) => SaveResponse::Failed {
+            message: error.to_string(),
+        },
+    }
+}
+
+#[tauri::command]
+pub fn hide_panel(app: tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("panel") {
+        let _ = window.hide();
+    }
+}
+
+fn limit_dto(limit: DailyLimitOutcome) -> LimitDto {
+    LimitDto {
+        current_total: limit.current_total,
+        new_minutes: limit.new_minutes,
+        projected_total: limit.projected_total,
+        remaining_minutes: limit.remaining_minutes,
+        overage_minutes: limit.overage_minutes,
+        headline: limit.band.headline(),
+    }
+}
+
+fn band_name(band: LimitBand) -> &'static str {
+    match band {
+        LimitBand::Normal => "normal",
+        LimitBand::Approaching => "approaching",
+        LimitBand::Exceeded => "exceeded",
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AssociateSave {
+    Saved {
+        name: String,
+        message: String,
+    },
+    NotInSheet {
+        name: String,
+    },
+    NotChecked {
+        name: String,
+        message: String,
+    },
+    ConfirmRename {
+        name: String,
+        count: i64,
+        message: String,
+    },
+    Invalid {
+        message: String,
+    },
+}
+
+#[tauri::command]
+pub fn save_associate(
+    state: State<'_, AppState>,
+    name: String,
+    confirm_unlisted: bool,
+    update_existing: bool,
+) -> AssociateSave {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return AssociateSave::Invalid {
+            message: "Enter an associate name.".into(),
+        };
+    }
+    let (chosen, matched_message) = match lookup_associate(&state, trimmed) {
+        Lookup::Matched(sheet_name) => {
+            let message = format!("Matched existing associate: {sheet_name}");
+            (sheet_name, message)
+        }
+        Lookup::Missing if !confirm_unlisted => {
+            return AssociateSave::NotInSheet {
+                name: trimmed.to_string(),
+            };
+        }
+        Lookup::Missing => (trimmed.to_string(), String::new()),
+        Lookup::Unchecked(message) if !confirm_unlisted => {
+            return AssociateSave::NotChecked {
+                name: trimmed.to_string(),
+                message,
+            };
+        }
+        Lookup::Unchecked(_) => (trimmed.to_string(), String::new()),
+    };
+    let current = state.tracker.associate_name().ok().flatten();
+    let changed = current
+        .as_deref()
+        .is_some_and(|old| !old.trim().eq_ignore_ascii_case(chosen.trim()));
+    if changed {
+        let count = state
+            .tracker
+            .database()
+            .count_entries_for_associate(current.as_deref().unwrap_or(""))
+            .unwrap_or(0);
+        if count > 0 && !update_existing {
+            return AssociateSave::ConfirmRename {
+                name: chosen,
+                count,
+                message: matched_message,
+            };
+        }
+        if count > 0 {
+            if let Err(error) = state
+                .tracker
+                .database()
+                .rename_associate(current.as_deref().unwrap_or(""), &chosen)
+            {
+                return AssociateSave::Invalid {
+                    message: error.to_string(),
+                };
+            }
+        }
+    }
+    if let Err(error) = state.tracker.set_associate_name(&chosen) {
+        return AssociateSave::Invalid {
+            message: error.to_string(),
+        };
+    }
+    let message = if changed && update_existing {
+        format!("Update queued. {matched_message}")
+    } else {
+        matched_message
+    };
+    AssociateSave::Saved {
+        name: chosen,
+        message,
+    }
+}
+
+#[tauri::command]
+pub fn save_connection(
+    state: State<'_, AppState>,
+    email: String,
+    sheet_link: String,
+) -> Result<(), String> {
+    let credentials = state
+        .credentials
+        .lock()
+        .map_err(|_| "The connection could not be saved.".to_string())?;
+    credentials
+        .save_connection(&email, &sheet_link)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn store_key(state: State<'_, AppState>, mut key_json: String) -> Result<(), String> {
+    let result = {
+        let mut credentials = state
+            .credentials
+            .lock()
+            .map_err(|_| "The key could not be saved.".to_string())?;
+        credentials.store_key(&key_json)
+    };
+    key_json.zeroize();
+    result.map_err(|error| error.to_string())
+}
+
+enum Lookup {
+    Matched(String),
+    Missing,
+    Unchecked(String),
+}
+
+fn lookup_associate(state: &AppState, trimmed: &str) -> Lookup {
+    let key = {
+        let Ok(mut credentials) = state.credentials.lock() else {
+            return Lookup::Unchecked("The sheet connection could not be read.".into());
+        };
+        let Ok(Some(spreadsheet_id)) = credentials.spreadsheet_id() else {
+            return Lookup::Unchecked(
+                "Connect the sheet in Settings before this name can be checked.".into(),
+            );
+        };
+        if spreadsheet_id != TEST_SPREADSHEET_ID {
+            return Lookup::Unchecked(Error::WrongSpreadsheet.to_string());
+        }
+        match credentials.load_key() {
+            Ok(key) => key,
+            Err(error) => return Lookup::Unchecked(error.to_string()),
+        }
+    };
+    let mut sheet = match GoogleSheet::connect(TEST_SPREADSHEET_ID, key.expose()) {
+        Ok(sheet) => sheet,
+        Err(error) => return Lookup::Unchecked(error.to_string()),
+    };
+    drop(key);
+    let names = match sheet.associate_values() {
+        Ok(names) => names,
+        Err(error) => return Lookup::Unchecked(error.to_string()),
+    };
+    match canonical_associate(trimmed, &names) {
+        Some(name) => Lookup::Matched(name.to_string()),
+        None => Lookup::Missing,
+    }
+}
+
+fn connection_snapshot(state: &AppState) -> (Option<String>, Option<String>, bool) {
+    let Ok(mut credentials) = state.credentials.lock() else {
+        return (None, None, false);
+    };
+    let email = credentials.service_account_email().ok().flatten();
+    let sheet_link = credentials.sheet_link().ok().flatten();
+    let key_saved = credentials
+        .key_status()
+        .ok()
+        .is_some_and(|status| status == tracker_core::KeyStatus::Available);
+    (email, sheet_link, key_saved)
+}
+
+fn field_name(field: Field) -> &'static str {
+    match field {
+        Field::SubjectLine => "subject_line",
+        Field::Platform => "platform",
+        Field::Minutes => "minutes",
+        Field::TaskType => "task_type",
+        Field::Date => "work_date",
+    }
+}
+
+#[derive(Serialize)]
+pub struct HistoryEntryDto {
+    entry_id: String,
+    subject_line: String,
+    platform: String,
+    task_type: String,
+    minutes: u32,
+    notes: String,
+    work_date: String,
+    sync_status: String,
+    pending_delete: bool,
+}
+
+#[derive(Serialize)]
+pub struct HistoryDayDto {
+    work_date: String,
+    total_minutes: i64,
+    band: &'static str,
+    entries: Vec<HistoryEntryDto>,
+}
+
+#[derive(Serialize)]
+pub struct HistoryDto {
+    days: Vec<HistoryDayDto>,
+}
+
+#[tauri::command]
+pub fn history(state: State<'_, AppState>) -> Result<HistoryDto, String> {
+    let days = state
+        .tracker
+        .history_days()
+        .map_err(|error| error.to_string())?;
+    Ok(HistoryDto {
+        days: days
+            .into_iter()
+            .map(|day| HistoryDayDto {
+                band: band_name(tracker_core::band_for_total(day.total_minutes)),
+                work_date: format_sheet_date(day.work_date),
+                total_minutes: day.total_minutes,
+                entries: day
+                    .entries
+                    .into_iter()
+                    .map(|entry| HistoryEntryDto {
+                        entry_id: entry.entry_id,
+                        subject_line: entry.subject_line,
+                        platform: entry.platform.as_str().to_string(),
+                        task_type: entry.task_type.as_str().to_string(),
+                        minutes: entry.minutes,
+                        notes: entry.notes.unwrap_or_default(),
+                        work_date: format_sheet_date(entry.work_date),
+                        sync_status: entry.sync_status.as_str().to_string(),
+                        pending_delete: entry.pending_delete,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    })
+}
+
+#[derive(serde::Deserialize)]
+pub struct EditPayload {
+    entry_id: String,
+    subject_line: String,
+    platform: String,
+    minutes: String,
+    task_type: String,
+    notes: String,
+    work_date: String,
+    acknowledge_daily_warning: bool,
+}
+
+#[tauri::command]
+pub fn save_edit(state: State<'_, AppState>, edit: EditPayload) -> SaveResponse {
+    let input = EditInput {
+        subject_line: edit.subject_line,
+        platform: edit.platform,
+        minutes: edit.minutes,
+        task_type: edit.task_type,
+        notes: edit.notes,
+        work_date: edit.work_date,
+    };
+    match state
+        .tracker
+        .edit_entry(&edit.entry_id, &input, edit.acknowledge_daily_warning)
+    {
+        Ok(tracker_core::EditOutcome::Saved(_)) => SaveResponse::Saved,
+        Ok(tracker_core::EditOutcome::NeedsConfirmation(limit)) => {
+            SaveResponse::NeedsConfirmation {
+                limit: limit_dto(limit),
+            }
+        }
+        Ok(tracker_core::EditOutcome::Blocked(limit)) => SaveResponse::Blocked {
+            limit: limit_dto(limit),
+        },
+        Err(Error::Validation(failure)) => SaveResponse::Invalid {
+            errors: failure
+                .errors
+                .into_iter()
+                .map(|error| FieldErrorDto {
+                    task_index: error.task_index,
+                    field: field_name(error.field),
+                    message: error.message,
+                })
+                .collect(),
+        },
+        Err(Error::EntryNotPending) => SaveResponse::Failed {
+            message: "This entry is waiting to be deleted.".into(),
+        },
+        Err(error) => SaveResponse::Failed {
+            message: error.to_string(),
+        },
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DeleteResponse {
+    Removed,
+    Queued,
+    Failed { message: String },
+}
+
+#[tauri::command]
+pub fn delete_entry(state: State<'_, AppState>, entry_id: String) -> DeleteResponse {
+    match state.tracker.delete_entry(&entry_id) {
+        Ok(Removal::Removed) => DeleteResponse::Removed,
+        Ok(Removal::Queued) => DeleteResponse::Queued,
+        Err(error) => DeleteResponse::Failed {
+            message: error.to_string(),
+        },
+    }
+}
+
+#[tauri::command]
+pub fn retry_entry(state: State<'_, AppState>, entry_id: String) -> Result<(), String> {
+    state
+        .tracker
+        .retry_entry(&entry_id)
+        .map_err(|error| error.to_string())
+}
+
+#[derive(Serialize)]
+pub struct EodDto {
+    subject: String,
+    body: String,
+    notice: Option<String>,
+    work_date: String,
+}
+
+#[tauri::command]
+pub fn end_of_day(state: State<'_, AppState>) -> Result<EodDto, String> {
+    let draft = state
+        .tracker
+        .end_of_day()
+        .map_err(|error| error.to_string())?;
+    let work_date = format_sheet_date(SystemClock.work_date());
+    Ok(EodDto {
+        subject: draft.subject,
+        body: draft.body,
+        notice: draft.notice,
+        work_date,
+    })
+}
+
+#[tauri::command]
+pub fn copy_text(app: AppHandle, text: String) -> Result<(), String> {
+    app.clipboard()
+        .write_text(text)
+        .map_err(|_| "The text could not be copied.".to_string())
+}

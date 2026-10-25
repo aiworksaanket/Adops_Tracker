@@ -1,0 +1,1235 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import "./styles.css";
+
+interface LogEntry {
+  entry_id: string;
+  subject_line: string;
+  minutes: number;
+  sync_status: string;
+}
+
+interface Session {
+  associate: string | null;
+  work_date: string;
+  total_minutes: number;
+  remaining_minutes: number;
+  overage_minutes: number;
+  band: "normal" | "approaching" | "exceeded";
+  warning_minutes: number;
+  target_minutes: number;
+  platforms: string[];
+  task_types: string[];
+  entries: LogEntry[];
+  notice: string | null;
+  email: string | null;
+  sheet_link: string | null;
+  key_saved: boolean;
+  share_instructions: string;
+}
+
+interface HistoryEntry {
+  entry_id: string;
+  subject_line: string;
+  platform: string;
+  task_type: string;
+  minutes: number;
+  notes: string;
+  work_date: string;
+  sync_status: string;
+  pending_delete: boolean;
+}
+
+interface HistoryDay {
+  work_date: string;
+  total_minutes: number;
+  band: string;
+  entries: HistoryEntry[];
+}
+
+type DeleteResult =
+  | { kind: "removed" }
+  | { kind: "queued" }
+  | { kind: "failed"; message: string };
+
+type AssociateSave =
+  | { kind: "saved"; name: string; message: string }
+  | { kind: "not_in_sheet"; name: string }
+  | { kind: "not_checked"; name: string; message: string }
+  | { kind: "confirm_rename"; name: string; count: number; message: string }
+  | { kind: "invalid"; message: string };
+
+interface Draft {
+  subject: string;
+  platform: string;
+  minutes: string;
+  taskType: string;
+  notes: string;
+}
+
+interface FieldError {
+  task_index: number;
+  field: "subject_line" | "platform" | "minutes" | "task_type";
+  message: string;
+}
+
+interface LimitInfo {
+  current_total: number;
+  new_minutes: number;
+  projected_total: number;
+  remaining_minutes: number;
+  overage_minutes: number;
+  headline: string | null;
+}
+
+type SaveResult =
+  | { kind: "saved" }
+  | { kind: "needs_confirmation"; limit: LimitInfo }
+  | { kind: "blocked"; limit: LimitInfo }
+  | { kind: "invalid"; errors: FieldError[] }
+  | { kind: "missing_associate"; message: string }
+  | { kind: "failed"; message: string };
+
+const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+const root = document.querySelector<HTMLDivElement>("#app");
+if (!root) {
+  throw new Error("Missing app root");
+}
+
+let session: Session | null = null;
+let drafts: Draft[] = [blankDraft()];
+let errors: FieldError[] = [];
+let banner: { tone: "warn" | "block" | "error" | "note"; title: string; body: string } | null = null;
+let saving = false;
+let success = false;
+let shortcutNote = "";
+let historyDays: HistoryDay[] = [];
+let editingId = "";
+let confirmingDeleteId = "";
+let historyNote = "";
+const historyErrors = new Map<string, string>();
+
+root.innerHTML = `
+  <section class="panel" id="panel">
+    <header>
+      <div>
+        <h1>Work log</h1>
+        <p class="date" id="work-date"></p>
+      </div>
+      <button class="icon-button" id="close" type="button" aria-label="Close">×</button>
+    </header>
+    <div class="summary" id="summary"></div>
+    <div class="notice" id="notice"></div>
+    <div class="today" id="today"></div>
+    <div class="tasks" id="tasks"></div>
+    <div class="success" id="success">Saved</div>
+    <div class="actions" id="actions"></div>
+      <section class="settings" id="settings">
+      <p id="setup-note" hidden></p>
+      <label class="field">Associate name
+        <input id="associate-name" autocomplete="name" spellcheck="false" />
+      </label>
+      <p class="error" id="associate-message" hidden></p>
+      <div class="row-actions" id="associate-actions"></div>
+      <label class="field">Service account email
+        <input id="account-email" autocomplete="off" spellcheck="false" />
+      </label>
+      <label class="field">Google Sheet link
+        <input id="sheet-link" autocomplete="off" spellcheck="false" />
+      </label>
+      <label class="field">Service account key
+        <textarea id="account-key" spellcheck="false" placeholder="Paste the JSON key once. It is stored in the Keychain and is not shown again."></textarea>
+      </label>
+      <p id="key-status"></p>
+      <p id="share-note"></p>
+      <button class="primary" id="save-connection" type="button">Save connection</button>
+    </section>
+    <section class="history" id="history"></section>
+    <section class="eod" id="eod">
+      <p id="eod-date"></p>
+      <p class="warn" id="eod-notice" hidden></p>
+      <label class="field">Subject
+        <textarea id="eod-subject" rows="2" spellcheck="false"></textarea>
+      </label>
+      <label class="field">Body
+        <textarea id="eod-body" rows="16" spellcheck="true"></textarea>
+      </label>
+      <p id="eod-status"></p>
+      <div class="row-actions">
+        <button class="secondary" id="copy-subject" type="button">Copy subject</button>
+        <button class="primary" id="copy-body" type="button">Copy body</button>
+      </div>
+    </section>
+  </section>
+`;
+
+const panel = required<HTMLElement>("#panel");
+const workDate = required<HTMLElement>("#work-date");
+const summary = required<HTMLElement>("#summary");
+const today = required<HTMLElement>("#today");
+const associateName = required<HTMLInputElement>("#associate-name");
+const associateMessage = required<HTMLElement>("#associate-message");
+const associateActions = required<HTMLElement>("#associate-actions");
+const accountEmail = required<HTMLInputElement>("#account-email");
+const sheetLink = required<HTMLInputElement>("#sheet-link");
+const accountKey = required<HTMLTextAreaElement>("#account-key");
+const keyStatus = required<HTMLElement>("#key-status");
+const shareNote = required<HTMLElement>("#share-note");
+const notice = required<HTMLElement>("#notice");
+const setupNote = required<HTMLElement>("#setup-note");
+const history = required<HTMLElement>("#history");
+const eodDate = required<HTMLElement>("#eod-date");
+const eodNotice = required<HTMLElement>("#eod-notice");
+const eodSubject = required<HTMLTextAreaElement>("#eod-subject");
+const eodBody = required<HTMLTextAreaElement>("#eod-body");
+const eodStatus = required<HTMLElement>("#eod-status");
+const tasks = required<HTMLElement>("#tasks");
+const actions = required<HTMLElement>("#actions");
+
+required<HTMLButtonElement>("#close").addEventListener("click", () => {
+  void closePanel();
+});
+
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    void closePanel();
+  }
+});
+
+required<HTMLButtonElement>("#save-connection").addEventListener("click", () => {
+  void saveConnection();
+});
+required<HTMLButtonElement>("#copy-subject").addEventListener("click", () => {
+  void copyEod("subject");
+});
+required<HTMLButtonElement>("#copy-body").addEventListener("click", () => {
+  void copyEod("body");
+});
+
+void boot();
+
+async function boot(): Promise<void> {
+  await listen<string>("shortcut-unavailable", () => {
+    shortcutNote =
+      "Shift+Z is unavailable. Use the menu bar icon. On macOS, allow AdOps Work Tracker in Accessibility settings.";
+    paintChrome();
+  });
+  await listen<{ subjects: string[] }>("panel-open", (event) => {
+    showEntry();
+    void refreshAndOpen(event.payload.subjects);
+  });
+  await listen("show-settings", () => {
+    void openSettings();
+  });
+  await listen("show-history", () => {
+    void openHistory();
+  });
+  await listen("show-eod", () => {
+    void openEod();
+  });
+  await listen("show-entry", () => {
+    showEntry();
+    paint();
+  });
+  await listen("sync-updated", () => {
+    void refreshSession();
+    if (panel.classList.contains("is-history")) {
+      void loadHistory();
+    }
+  });
+  try {
+    session = await invoke<Session>("session");
+  } catch (error) {
+    banner = {
+      tone: "error",
+      title: "Could not open the local log",
+      body: error instanceof Error ? error.message : "The local database could not be read.",
+    };
+  }
+  paint();
+  if (setupIncomplete(session)) {
+    await openSettings();
+  }
+}
+
+async function refreshAndOpen(subjects: string[]): Promise<void> {
+  let sessionError = "";
+  try {
+    session = await invoke<Session>("session");
+  } catch (error) {
+    sessionError = error instanceof Error ? error.message : "The local database could not be read.";
+  }
+  applySubjects(subjects);
+  if (sessionError) {
+    banner = { tone: "error", title: "Could not open the local log", body: sessionError };
+    paintChrome();
+  }
+}
+
+function applySubjects(subjects: string[]): void {
+  success = false;
+  panel.classList.remove("is-success", "is-closing");
+  errors = [];
+  banner = null;
+  drafts = subjects.length === 0 ? [blankDraft()] : subjects.map((subject) => ({ ...blankDraft(), subject }));
+  paint();
+  const first = tasks.querySelector("input");
+  if (first instanceof HTMLInputElement) {
+    first.focus();
+  }
+}
+
+function paint(): void {
+  paintChrome();
+  paintTasks();
+  paintActions();
+}
+
+function paintChrome(): void {
+  workDate.textContent = session ? `Work day ${session.work_date}` : "";
+  const pending = pendingMinutes();
+  const total = session?.total_minutes ?? 0;
+  const projected = total + pending;
+  const band = bandFor(projected);
+  summary.className = `summary ${band === "normal" ? "" : band}`.trim();
+  const logged = document.createElement("strong");
+  logged.textContent = `${formatMinutes(total)} logged`;
+  summary.replaceChildren(logged);
+  const detail = document.createElement("div");
+  if (band === "exceeded") {
+    detail.textContent = `${formatMinutes(Math.max(projected - target(), 0))} over nine hours`;
+  } else {
+    detail.textContent = `${formatMinutes(Math.max(target() - projected, 0))} left before nine hours`;
+  }
+  summary.append(detail);
+  if (pending > 0) {
+    const pendingLine = document.createElement("span");
+    pendingLine.className = "pending";
+    pendingLine.textContent = `Pending ${formatMinutes(pending)}`;
+    summary.append(pendingLine);
+  }
+
+  notice.replaceChildren();
+  if (shortcutNote) {
+    notice.append(bannerElement("note", "Shortcut", shortcutNote));
+  }
+  if (session?.notice) {
+    notice.append(bannerElement("warn", "Sheet sync", session.notice));
+  }
+  if (banner) {
+    notice.append(bannerElement(banner.tone, banner.title, banner.body));
+  }
+  paintToday();
+}
+
+function paintToday(): void {
+  today.replaceChildren();
+  const entries = session?.entries ?? [];
+  if (entries.length === 0) {
+    return;
+  }
+  const heading = document.createElement("h2");
+  heading.textContent = "Today";
+  today.append(heading);
+  for (const entry of entries) {
+    const row = document.createElement("div");
+    row.className = "today-row";
+    const subject = document.createElement("span");
+    subject.textContent = `${entry.subject_line} · ${formatMinutes(entry.minutes)}`;
+    const status = document.createElement("span");
+    status.className = `pill ${entry.sync_status}`;
+    status.textContent = statusLabel(entry.sync_status);
+    row.append(subject, status);
+    today.append(row);
+  }
+}
+
+function setupIncomplete(current: Session | null): boolean {
+  if (!current) {
+    return true;
+  }
+  return !current.associate || !current.email || !current.sheet_link || !current.key_saved;
+}
+
+function showEntry(): void {
+  panel.classList.remove("is-settings", "is-history", "is-eod");
+  const title = document.querySelector("h1");
+  if (title) {
+    title.textContent = "Work log";
+  }
+}
+
+async function openSettings(): Promise<void> {
+  panel.classList.add("is-settings");
+  panel.classList.remove("is-history", "is-eod", "is-success", "is-closing");
+  const title = document.querySelector("h1");
+  if (title) {
+    title.textContent = "Settings";
+  }
+  await refreshSession();
+  associateName.value = session?.associate ?? "";
+  accountEmail.value = session?.email ?? "";
+  sheetLink.value = session?.sheet_link ?? "";
+  accountKey.value = "";
+  keyStatus.textContent = session?.key_saved ? "Key saved in the Keychain." : "No key saved yet.";
+  shareNote.textContent = session?.share_instructions ?? "";
+  const firstRun = setupIncomplete(session);
+  setupNote.hidden = !firstRun;
+  setupNote.textContent = firstRun
+    ? "Before the first save, enter your associate name, the service account email, the test sheet link, and paste the key once."
+    : "";
+  associateMessage.hidden = true;
+  associateMessage.textContent = "";
+  renderAssociateActions("save");
+}
+
+function renderAssociateActions(mode: "save" | "confirm" | "rename"): void {
+  associateActions.replaceChildren();
+  if (mode === "save") {
+    associateActions.append(actionButton("Save name", "primary", () => {
+      void commitAssociate(false, false);
+    }));
+    return;
+  }
+  if (mode === "confirm") {
+    associateActions.append(
+      actionButton("Confirm", "primary", () => {
+        void commitAssociate(true, false);
+      }),
+      actionButton("Fix", "secondary", () => {
+        associateMessage.hidden = true;
+        renderAssociateActions("save");
+        associateName.focus();
+      }),
+    );
+    return;
+  }
+  associateActions.append(
+    actionButton("Update", "primary", () => {
+      void commitAssociate(true, true);
+    }),
+    actionButton("Cancel", "secondary", () => {
+      associateName.value = session?.associate ?? "";
+      associateMessage.hidden = true;
+      renderAssociateActions("save");
+    }),
+  );
+}
+
+async function openEod(): Promise<void> {
+  panel.classList.add("is-eod");
+  panel.classList.remove("is-settings", "is-history", "is-success", "is-closing");
+  const title = document.querySelector("h1");
+  if (title) {
+    title.textContent = "EOD summary";
+  }
+  eodStatus.textContent = "";
+  try {
+    const draft = await invoke<{
+      subject: string;
+      body: string;
+      notice: string | null;
+      work_date: string;
+    }>("end_of_day");
+    eodDate.textContent = `Work day ${draft.work_date}`;
+    eodSubject.value = draft.subject;
+    eodBody.value = draft.body;
+    eodNotice.hidden = !draft.notice;
+    eodNotice.textContent = draft.notice ?? "";
+  } catch (error) {
+    eodDate.textContent = "";
+    eodSubject.value = "";
+    eodBody.value = "";
+    eodNotice.hidden = false;
+    eodNotice.textContent = errorText(error);
+  }
+}
+
+async function copyEod(part: "subject" | "body"): Promise<void> {
+  const text = part === "subject" ? eodSubject.value : eodBody.value;
+  try {
+    await invoke("copy_text", { text });
+    eodStatus.textContent = part === "subject" ? "Subject copied." : "Body copied.";
+  } catch (error) {
+    eodStatus.textContent = errorText(error);
+  }
+}
+
+async function openHistory(): Promise<void> {
+  panel.classList.add("is-history");
+  panel.classList.remove("is-settings", "is-eod", "is-success", "is-closing");
+  const title = document.querySelector("h1");
+  if (title) {
+    title.textContent = "History";
+  }
+  editingId = "";
+  confirmingDeleteId = "";
+  historyErrors.clear();
+  historyNote = "";
+  await refreshSession();
+  await loadHistory();
+}
+
+async function loadHistory(): Promise<void> {
+  try {
+    const payload = await invoke<{ days: HistoryDay[] }>("history");
+    historyDays = payload.days;
+    historyNote = "";
+  } catch (error) {
+    historyDays = [];
+    historyNote = errorText(error);
+  }
+  paintHistory();
+}
+
+function paintHistory(): void {
+  history.replaceChildren();
+  const generate = actionButton("Generate EOD Summary", "primary", () => {
+    void openEod();
+  });
+  history.append(generate);
+  if (historyNote) {
+    const note = document.createElement("p");
+    note.className = "error";
+    note.textContent = historyNote;
+    history.append(note);
+  }
+  if (historyDays.length === 0 && !historyNote) {
+    const empty = document.createElement("p");
+    empty.className = "muted";
+    empty.textContent = "No entries yet.";
+    history.append(empty);
+    return;
+  }
+  for (const day of historyDays) {
+    const section = document.createElement("section");
+    section.className = "day";
+    const heading = document.createElement("h2");
+    heading.textContent = `${day.work_date} · ${formatMinutes(day.total_minutes)} of 9h`;
+    section.append(heading);
+    for (const entry of day.entries) {
+      section.append(historyCard(entry));
+    }
+    history.append(section);
+  }
+}
+
+function historyCard(entry: HistoryEntry): HTMLElement {
+  const card = document.createElement("article");
+  card.className = "card";
+  if (editingId === entry.entry_id) {
+    card.append(historyEditor(entry));
+    return card;
+  }
+  const subject = document.createElement("strong");
+  subject.textContent = entry.subject_line;
+  const status = document.createElement("span");
+  status.className = `pill ${entry.pending_delete && entry.sync_status !== "needs_review" ? "queued" : entry.sync_status}`;
+  status.textContent = entry.pending_delete
+    ? entry.sync_status === "needs_review"
+      ? "Needs review"
+      : "Deleting"
+    : statusLabel(entry.sync_status);
+  const line = document.createElement("p");
+  line.textContent = `${entry.platform} · ${entry.task_type} · ${formatMinutes(entry.minutes)}`;
+  card.append(subject, status, line);
+  if (entry.notes) {
+    const notes = document.createElement("p");
+    notes.textContent = entry.notes;
+    card.append(notes);
+  }
+  const row = document.createElement("div");
+  row.className = "row-actions";
+  if (confirmingDeleteId === entry.entry_id) {
+    const question = document.createElement("p");
+    question.textContent = "Delete this entry?";
+    card.append(question);
+    row.append(
+      actionButton("Delete", "primary", () => {
+        void confirmDelete(entry.entry_id);
+      }),
+      actionButton("Cancel", "secondary", () => {
+        confirmingDeleteId = "";
+        paintHistory();
+      }),
+    );
+  } else {
+    if (!entry.pending_delete) {
+      row.append(
+        actionButton("Edit", "secondary", () => {
+          editingId = entry.entry_id;
+          confirmingDeleteId = "";
+          historyErrors.clear();
+          paintHistory();
+        }),
+        actionButton("Delete", "secondary", () => {
+          confirmingDeleteId = entry.entry_id;
+          paintHistory();
+        }),
+      );
+    }
+    if (entry.sync_status === "needs_review") {
+      row.append(
+        actionButton("Retry", "secondary", () => {
+          void retryHistoryEntry(entry.entry_id);
+        }),
+      );
+    }
+  }
+  card.append(row);
+  return card;
+}
+
+function historyEditor(entry: HistoryEntry): HTMLElement {
+  const form = document.createElement("div");
+  form.className = "editor";
+  form.append(
+    labeledField("Subject line", "subject_line", "text", entry.subject_line),
+    labeledSelect("Platform", "platform", session?.platforms ?? [], entry.platform),
+    labeledSelect("Task type", "task_type", session?.task_types ?? [], entry.task_type),
+    labeledField("Minutes", "minutes", "text", String(entry.minutes)),
+    labeledField("Notes", "notes", "text", entry.notes),
+    labeledField("Date", "work_date", "date", sheetDateToInput(entry.work_date)),
+  );
+  const row = document.createElement("div");
+  row.className = "row-actions";
+  row.append(
+    actionButton("Save", "primary", () => {
+      void saveHistoryEdit(entry.entry_id, form, false);
+    }),
+    actionButton("Cancel", "secondary", () => {
+      editingId = "";
+      historyErrors.clear();
+      banner = null;
+      paintHistory();
+      paintChrome();
+    }),
+  );
+  form.append(row);
+  return form;
+}
+
+function labeledField(label: string, field: string, type: string, value: string): HTMLLabelElement {
+  const wrap = document.createElement("label");
+  wrap.className = historyErrors.has(field) ? "field invalid" : "field";
+  wrap.append(document.createTextNode(label));
+  const input = document.createElement("input");
+  input.type = type;
+  input.dataset.field = field;
+  input.value = value;
+  wrap.append(input);
+  const message = historyErrors.get(field);
+  if (message) {
+    const error = document.createElement("p");
+    error.className = "error";
+    error.textContent = message;
+    wrap.append(error);
+  }
+  return wrap;
+}
+
+function labeledSelect(label: string, field: string, options: string[], value: string): HTMLLabelElement {
+  const wrap = document.createElement("label");
+  wrap.className = historyErrors.has(field) ? "field invalid" : "field";
+  wrap.append(document.createTextNode(label));
+  const select = document.createElement("select");
+  select.dataset.field = field;
+  for (const option of options) {
+    const item = document.createElement("option");
+    item.value = option;
+    item.textContent = option;
+    item.selected = option === value;
+    select.append(item);
+  }
+  wrap.append(select);
+  const message = historyErrors.get(field);
+  if (message) {
+    const error = document.createElement("p");
+    error.className = "error";
+    error.textContent = message;
+    wrap.append(error);
+  }
+  return wrap;
+}
+
+async function saveHistoryEdit(entryId: string, form: HTMLElement, acknowledge: boolean): Promise<void> {
+  const value = (field: string) => {
+    const element = form.querySelector(`[data-field="${field}"]`);
+    if (element instanceof HTMLInputElement || element instanceof HTMLSelectElement) {
+      return element.value;
+    }
+    return "";
+  };
+  historyErrors.clear();
+  const result = await invoke<SaveResult>("save_edit", {
+    edit: {
+      entry_id: entryId,
+      subject_line: value("subject_line"),
+      platform: value("platform"),
+      minutes: value("minutes"),
+      task_type: value("task_type"),
+      notes: value("notes"),
+      work_date: value("work_date").includes("-") && value("work_date").length === 10 && value("work_date")[4] === "-"
+        ? inputDateToSheet(value("work_date"))
+        : value("work_date"),
+      acknowledge_daily_warning: acknowledge,
+    },
+  });
+  if (result.kind === "saved") {
+    editingId = "";
+    banner = null;
+    await refreshSession();
+    await loadHistory();
+    return;
+  }
+  if (result.kind === "invalid") {
+    for (const error of result.errors) {
+      historyErrors.set(error.field, error.message);
+    }
+    paintHistory();
+    return;
+  }
+  if (result.kind === "needs_confirmation") {
+    banner = {
+      tone: "warn",
+      title: result.limit.headline ?? "Approaching 9-hour limit",
+      body: `${formatMinutes(result.limit.projected_total)} on that day. Save this edit?`,
+    };
+    paintChrome();
+    const row = form.querySelector(".row-actions");
+    if (row) {
+      row.replaceChildren(
+        actionButton("Save", "primary", () => {
+          void saveHistoryEdit(entryId, form, true);
+        }),
+        actionButton("Cancel", "secondary", () => {
+          banner = null;
+          paintChrome();
+          paintHistory();
+        }),
+      );
+    }
+    return;
+  }
+  if (result.kind === "blocked") {
+    banner = {
+      tone: "error",
+      title: "9-hour limit exceeded",
+      body: `${formatMinutes(result.limit.projected_total)} on that day. This edit was not saved.`,
+    };
+    paintChrome();
+    return;
+  }
+  if (result.kind === "failed" || result.kind === "missing_associate") {
+    historyNote = result.message;
+    paintHistory();
+  }
+}
+
+async function confirmDelete(entryId: string): Promise<void> {
+  const result = await invoke<DeleteResult>("delete_entry", { entryId });
+  confirmingDeleteId = "";
+  if (result.kind === "failed") {
+    historyNote = result.message;
+  }
+  await loadHistory();
+}
+
+async function retryHistoryEntry(entryId: string): Promise<void> {
+  try {
+    await invoke("retry_entry", { entryId });
+    historyNote = "";
+  } catch (error) {
+    historyNote = errorText(error);
+  }
+  await loadHistory();
+}
+
+function sheetDateToInput(value: string): string {
+  const [month, day, year] = value.split("-");
+  if (!month || !day || !year) {
+    return "";
+  }
+  return `${year}-${month}-${day}`;
+}
+
+function inputDateToSheet(value: string): string {
+  const [year, month, day] = value.split("-");
+  if (!year || !month || !day) {
+    return value;
+  }
+  return `${month}-${day}-${year}`;
+}
+
+async function commitAssociate(confirmUnlisted: boolean, updateExisting: boolean): Promise<void> {
+  const result = await invoke<AssociateSave>("save_associate", {
+    name: associateName.value,
+    confirmUnlisted,
+    updateExisting,
+  });
+  if (result.kind === "saved") {
+    associateMessage.className = "ok";
+    associateMessage.hidden = false;
+    associateMessage.textContent = result.message.trim().length > 0 ? result.message : "Saved.";
+    renderAssociateActions("save");
+    await refreshSession();
+    associateName.value = session?.associate ?? result.name;
+    return;
+  }
+  if (result.kind === "not_in_sheet") {
+    associateMessage.className = "error";
+    associateMessage.hidden = false;
+    associateMessage.textContent = "This name is not in the sheet yet";
+    renderAssociateActions("confirm");
+    return;
+  }
+  if (result.kind === "not_checked") {
+    associateMessage.className = "error";
+    associateMessage.hidden = false;
+    associateMessage.textContent = result.message;
+    renderAssociateActions("confirm");
+    return;
+  }
+  if (result.kind === "confirm_rename") {
+    associateMessage.className = "error";
+    associateMessage.hidden = false;
+    const prefix = result.message ? `${result.message} ` : "";
+    associateMessage.textContent = `${prefix}Update all ${result.count} entries to the new name?`;
+    renderAssociateActions("rename");
+    return;
+  }
+  associateMessage.className = "error";
+  associateMessage.hidden = false;
+  associateMessage.textContent = result.message;
+}
+
+async function saveConnection(): Promise<void> {
+  try {
+    await invoke("save_connection", {
+      email: accountEmail.value,
+      sheetLink: sheetLink.value,
+    });
+    if (accountKey.value.trim().length > 0) {
+      await invoke("store_key", { keyJson: accountKey.value });
+      accountKey.value = "";
+    }
+    await refreshSession();
+    keyStatus.textContent = session?.key_saved ? "Key saved in the Keychain." : "No key saved yet.";
+    shareNote.textContent = session?.share_instructions ?? "";
+  } catch (error) {
+    keyStatus.textContent = errorText(error);
+  }
+}
+
+async function refreshSession(): Promise<void> {
+  try {
+    session = await invoke<Session>("session");
+  } catch (error) {
+    banner = { tone: "error", title: "Could not open the local log", body: errorText(error) };
+  }
+  paintChrome();
+}
+
+function statusLabel(status: string): string {
+  if (status === "synced") {
+    return "Synced";
+  }
+  if (status === "needs_review") {
+    return "Needs review";
+  }
+  return "Queued";
+}
+
+function actionButton(label: string, tone: "primary" | "secondary", onClick: () => void): HTMLButtonElement {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = tone;
+  button.textContent = label;
+  button.addEventListener("click", onClick);
+  return button;
+}
+
+function errorText(error: unknown): string {
+  if (typeof error === "string") {
+    return error;
+  }
+  if (error instanceof Error) {
+    return error.message;
+  }
+  return "The request could not be completed.";
+}
+
+function paintTasks(): void {
+  const multi = drafts.length > 1;
+  tasks.className = multi ? "tasks multi" : "tasks";
+  tasks.replaceChildren();
+  drafts.forEach((draft, index) => {
+    const card = document.createElement("article");
+    card.className = "card";
+    if (multi) {
+      const head = document.createElement("div");
+      head.className = "card-head";
+      const title = document.createElement("span");
+      title.textContent = `Task ${index + 1}`;
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "text danger";
+      remove.textContent = "Remove";
+      remove.addEventListener("click", () => {
+        drafts.splice(index, 1);
+        if (drafts.length === 0) {
+          drafts = [blankDraft()];
+        }
+        errors = [];
+        banner = null;
+        paint();
+      });
+      head.append(title, remove);
+      card.append(head);
+    }
+    card.append(
+      field("Subject line", "text", draft.subject, "subject_line", index, (value) => {
+        draft.subject = value;
+      }),
+      minutesAndPlatform(draft, index),
+      selectField("Task type", draft.taskType, session?.task_types ?? [], "task_type", index, (value) => {
+        draft.taskType = value;
+      }),
+      notesField(draft),
+    );
+    tasks.append(card);
+  });
+}
+
+function paintActions(): void {
+  actions.replaceChildren();
+  const links = document.createElement("div");
+  links.className = "links";
+  const add = document.createElement("button");
+  add.type = "button";
+  add.className = "text";
+  add.textContent = "Add another task";
+  add.addEventListener("click", () => {
+    drafts.push(blankDraft());
+    banner = null;
+    paint();
+  });
+  links.append(add);
+  if (drafts.length > 1) {
+    const combined = document.createElement("span");
+    combined.textContent = `Combined ${formatMinutes(pendingMinutes())}`;
+    links.append(combined);
+  }
+
+  const save = document.createElement("button");
+  save.type = "button";
+  save.className = "primary";
+  const confirmingWarning = banner?.tone === "warn";
+  save.textContent = saving ? "Saving…" : drafts.length > 1 ? "Save all tasks" : "Save";
+  save.disabled = saving || success || banner?.tone === "block";
+  save.addEventListener("click", () => {
+    void onSave(confirmingWarning);
+  });
+  actions.append(links, save);
+  if (confirmingWarning) {
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "secondary";
+    cancel.textContent = "Cancel";
+    cancel.addEventListener("click", () => {
+      banner = null;
+      paint();
+    });
+    actions.append(cancel);
+  }
+}
+
+async function onSave(acknowledge: boolean): Promise<void> {
+  saving = true;
+  paintActions();
+  let result: SaveResult;
+  try {
+    result = await invoke<SaveResult>("save_tasks", {
+      tasks: drafts.map((draft) => ({
+        subject_line: draft.subject,
+        platform: draft.platform,
+        minutes: draft.minutes,
+        task_type: draft.taskType,
+        notes: draft.notes,
+      })),
+      acknowledgeDailyWarning: acknowledge,
+    });
+  } catch (error) {
+    saving = false;
+    banner = {
+      tone: "error",
+      title: "Could not save",
+      body: error instanceof Error ? error.message : "The save could not be completed.",
+    };
+    paint();
+    return;
+  }
+  saving = false;
+  errors = [];
+  banner = null;
+  if (result.kind === "saved") {
+    success = true;
+    panel.classList.add("is-success");
+    paintChrome();
+    paintActions();
+    window.setTimeout(() => {
+      void closePanel();
+    }, reduceMotion ? 0 : 750);
+    return;
+  }
+  if (result.kind === "invalid") {
+    errors = result.errors;
+    paint();
+    focusFirstInvalid();
+    return;
+  }
+  if (result.kind === "missing_associate") {
+    await openSettings();
+    associateMessage.hidden = false;
+    associateMessage.textContent = "Enter your associate name before the first save.";
+    associateName.focus();
+    return;
+  }
+  if (result.kind === "needs_confirmation") {
+    banner = {
+      tone: "warn",
+      title: result.limit.headline ?? "Approaching 9-hour limit",
+      body: `${formatMinutes(result.limit.current_total)} logged, ${formatMinutes(result.limit.new_minutes)} new, ${formatMinutes(result.limit.projected_total)} projected, ${formatMinutes(result.limit.remaining_minutes)} left.`,
+    };
+    paint();
+    return;
+  }
+  if (result.kind === "blocked") {
+    banner = {
+      tone: "block",
+      title: result.limit.headline ?? "9-hour limit exceeded",
+      body: `${formatMinutes(result.limit.current_total)} logged, ${formatMinutes(result.limit.new_minutes)} new, ${formatMinutes(result.limit.projected_total)} projected, ${formatMinutes(result.limit.overage_minutes)} over. Lower the minutes or remove a task.`,
+    };
+    paint();
+    return;
+  }
+  banner = { tone: "error", title: "Could not save", body: result.message };
+  paint();
+}
+
+async function closePanel(): Promise<void> {
+  if (panel.classList.contains("is-closing")) {
+    return;
+  }
+  panel.classList.add("is-closing");
+  window.setTimeout(() => {
+    void invoke("hide_panel");
+    success = false;
+    banner = null;
+    errors = [];
+    drafts = [blankDraft()];
+    panel.classList.remove("is-closing", "is-success");
+    paint();
+  }, reduceMotion ? 0 : 160);
+}
+
+function field(
+  label: string,
+  type: string,
+  value: string,
+  key: FieldError["field"],
+  index: number,
+  onInput: (value: string) => void,
+): HTMLElement {
+  const wrap = document.createElement("label");
+  wrap.className = "field";
+  const caption = document.createElement("span");
+  caption.textContent = label;
+  const input = document.createElement("input");
+  input.type = type;
+  input.value = value;
+  input.autocomplete = "off";
+  input.spellcheck = false;
+  input.addEventListener("input", () => {
+    onInput(input.value);
+    dismissFieldError(wrap, index, key);
+    paintChrome();
+    if (key === "minutes") {
+      paintActions();
+    }
+  });
+  wrap.append(caption, input, errorLine(index, key));
+  if (hasError(index, key)) {
+    wrap.classList.add("invalid");
+  }
+  return wrap;
+}
+
+function minutesAndPlatform(draft: Draft, index: number): HTMLElement {
+  const row = document.createElement("div");
+  row.className = "row";
+  row.append(
+    selectField("Platform", draft.platform, session?.platforms ?? [], "platform", index, (value) => {
+      draft.platform = value;
+    }),
+    field("Minutes", "text", draft.minutes, "minutes", index, (value) => {
+      draft.minutes = value;
+    }),
+  );
+  return row;
+}
+
+function selectField(
+  label: string,
+  value: string,
+  options: string[],
+  key: FieldError["field"],
+  index: number,
+  onChange: (value: string) => void,
+): HTMLElement {
+  const wrap = document.createElement("label");
+  wrap.className = "field";
+  const caption = document.createElement("span");
+  caption.textContent = label;
+  const select = document.createElement("select");
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = "Choose";
+  select.append(placeholder);
+  for (const option of options) {
+    const item = document.createElement("option");
+    item.value = option;
+    item.textContent = option;
+    select.append(item);
+  }
+  select.value = value;
+  select.addEventListener("change", () => {
+    onChange(select.value);
+    dismissFieldError(wrap, index, key);
+  });
+  wrap.append(caption, select, errorLine(index, key));
+  if (hasError(index, key)) {
+    wrap.classList.add("invalid");
+  }
+  return wrap;
+}
+
+function notesField(draft: Draft): HTMLElement {
+  const wrap = document.createElement("label");
+  wrap.className = "field";
+  const caption = document.createElement("span");
+  caption.textContent = "Notes";
+  const input = document.createElement("textarea");
+  input.value = draft.notes;
+  input.addEventListener("input", () => {
+    draft.notes = input.value;
+  });
+  wrap.append(caption, input);
+  return wrap;
+}
+
+function errorLine(index: number, key: FieldError["field"]): HTMLElement {
+  const line = document.createElement("p");
+  line.className = "error";
+  const message = errors.find((error) => error.task_index === index && error.field === key)?.message;
+  line.hidden = !message;
+  line.textContent = message ?? "";
+  return line;
+}
+
+function hasError(index: number, key: FieldError["field"]): boolean {
+  return errors.some((error) => error.task_index === index && error.field === key);
+}
+
+function dismissFieldError(wrap: HTMLElement, index: number, key: FieldError["field"]): void {
+  errors = errors.filter((error) => !(error.task_index === index && error.field === key));
+  wrap.classList.remove("invalid");
+  const line = wrap.querySelector(".error");
+  if (line) {
+    line.textContent = "";
+    if (line instanceof HTMLElement) {
+      line.hidden = true;
+    }
+  }
+  if (banner) {
+    banner = null;
+    paintChrome();
+    paintActions();
+  }
+}
+
+function focusFirstInvalid(): void {
+  const first = errors[0];
+  if (!first) {
+    return;
+  }
+  const card = tasks.querySelectorAll(".card")[first.task_index];
+  const invalid = card?.querySelector(".invalid input, .invalid select");
+  if (invalid instanceof HTMLElement) {
+    invalid.focus();
+  }
+}
+
+function bannerElement(tone: string, title: string, body: string): HTMLElement {
+  const box = document.createElement("div");
+  box.className = `banner ${tone}`;
+  const heading = document.createElement("h2");
+  heading.textContent = title;
+  const copy = document.createElement("p");
+  copy.textContent = body;
+  box.append(heading, copy);
+  return box;
+}
+
+function pendingMinutes(): number {
+  return drafts.reduce((sum, draft) => {
+    const value = draft.minutes.trim();
+    if (!/^\d+$/.test(value)) {
+      return sum;
+    }
+    const parsed = Number(value);
+    return parsed > 0 ? sum + parsed : sum;
+  }, 0);
+}
+
+function bandFor(minutes: number): Session["band"] {
+  const warning = session?.warning_minutes ?? 420;
+  const limit = target();
+  if (minutes > limit) {
+    return "exceeded";
+  }
+  if (minutes >= warning) {
+    return "approaching";
+  }
+  return "normal";
+}
+
+function target(): number {
+  return session?.target_minutes ?? 540;
+}
+
+function formatMinutes(minutes: number): string {
+  const whole = Math.max(0, Math.round(minutes));
+  const hours = Math.floor(whole / 60);
+  const rest = whole % 60;
+  if (hours === 0) {
+    return `${rest}m`;
+  }
+  if (rest === 0) {
+    return `${hours}h`;
+  }
+  return `${hours}h ${rest}m`;
+}
+
+function blankDraft(): Draft {
+  return { subject: "", platform: "", minutes: "", taskType: "", notes: "" };
+}
+
+function required<T extends Element>(selector: string): T {
+  const element = document.querySelector<T>(selector);
+  if (!element) {
+    throw new Error(`Missing ${selector}`);
+  }
+  return element;
+}
