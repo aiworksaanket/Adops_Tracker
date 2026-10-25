@@ -29,7 +29,7 @@ These replace the earlier open items they name.
 | D8 | History. The menu-bar icon opens History beside Settings. It lists this app's entries grouped by work day, newest day first, and in save order within the day. Each entry shows Queued, Synced, or Needs review. Editable fields are Subject Line, Platform, Task Type, Minutes, Notes, and Date. A picked date is the work date; Completed Date is set to the same value. The 6:00 AM cutoff applies to new entries, not to a date chosen in History. |
 | D9 | End-of-day email. Generate it from the menu-bar icon and from History for the current work day, using the 6:00 AM cutoff. Do not send it. Platform headings use the stored Platform value. QA, Trafficking, and Preview Link QA keep their fixed headings. Every other task type goes in one Additional Tasks section, one line per task, with no further categories. |
 | D10 | Installers. Windows 10 and 11, 64-bit. macOS 12 Monterey or later, Apple Silicon and Intel. Builds are unsigned. The Mac disk image is built on a Mac. The Windows NSIS installer and MSI are built by GitHub Actions on `windows-latest`. No signing certificate and no service account key are in the workflow or the installer. A clean launch opens Settings until the associate name, service account email, sheet link, and key are all saved. |
-| Earlier | The app shell is Tauri, with Rust application logic in one codebase. The work day changes at 6:00 AM local time. New sheet rows are inserted on the current Total Min / Total Hr footer row so the footer shifts down, never below it. Development writes use the test sheet only, until an explicit switch to the live tracker. |
+| Earlier | The app shell is Tauri, with Rust application logic in one codebase. The work day changes at 6:00 AM local time. New sheet rows are inserted after the last non-empty row and above a `Total Min =` footer, when that footer exists. A sheet without that footer still receives the row. Development writes use the test sheet only, until an explicit switch to the live tracker. |
 
 Test sheet, and the only sheet the app may write to until told otherwise:
 
@@ -261,7 +261,7 @@ A History date change that belongs on another month tab moves the row. The old r
 
 ### 9.2 Footer
 
-The data tab has blank rows and a Total Min / Total Hr footer. Find that footer and insert the new row on the footer's current row so the footer moves down. Never append below the footer. After a confirmed write, store that sheet row number on the local entry.
+The data tab may have blank rows and a footer. The footer is the row that contains `Total Min =`. Insert the new row after the last non-empty row above that footer, so the row stays above the blank padding and the footer. If that footer is missing, append the row after the last non-empty row instead of leaving it queued. Never append below the footer. After a confirmed write, store that sheet row number on the local entry.
 
 ### 9.3 Offline queue
 
@@ -406,7 +406,7 @@ Opening the panel, saving, History, editing, and EOD generation work offline.
 - With the network off, a save writes to SQLite, the panel closes, and the entry shows Queued. The UI does not wait on the network.
 - Retries follow 30 seconds, 2 minutes, and 10 minutes, then every 10 minutes. The entry survives a restart.
 - On reconnect, rows reach the sheet in save order, with no duplicate Entry IDs, and then show Synced.
-- New rows land above the Total Min / Total Hr footer.
+- New rows land after the last data row and above a `Total Min =` footer. A sheet without that footer still receives the row.
 - Rows go to the month tab from D1. A missing tab leaves the entry Queued and shows a warning.
 - Date and Completed Date are MM-DD-YYYY and equal.
 - The Entry ID is in hidden column L and the original 11 columns are intact.

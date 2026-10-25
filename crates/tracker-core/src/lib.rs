@@ -1,7 +1,7 @@
 //! Local-first core for AdOps Work Tracker.
 //!
 //! Windows and macOS share this crate. The Tauri shell is a later phase.
-//! Sheet writes insert above the Total Min / Total Hr footer. Date and
+//! Sheet writes insert after the last data row, above a `Total Min =` footer. Date and
 //! Completed Date are MM-DD-YYYY and equal. The month tab is `Mon YYYY`,
 //! for example `Oct 2026`. The Entry ID goes in hidden column L.
 
@@ -48,7 +48,7 @@ pub use model::{Entry, Platform, PreEdit, SyncStatus, TaskType, COMPLETED_STATUS
 pub use outcome::{EditOutcome, SaveOutcome};
 pub use paths::AppPaths;
 pub use sheet::{
-    canonical_associate, data_row_above_footer, find_footer_row, format_sheet_date,
+    canonical_associate, data_row_above_footer, find_footer_row, format_sheet_date, insert_index,
     is_exact_month_tab, month_tab_name, tracker_dates, TrackerDates, ENTRY_ID_COLUMN,
     ENTRY_ID_HEADER, TEST_SPREADSHEET_ID,
 };

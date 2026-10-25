@@ -97,11 +97,37 @@ pub fn tracker_dates(work_date: NaiveDate) -> TrackerDates {
     }
 }
 
-/// The totals footer is the row that contains both labels, in one cell or across cells.
+/// The totals footer is the row that contains `Total Min =`.
 pub fn find_footer_row(rows: &[Vec<String>]) -> Option<i64> {
     rows.iter()
-        .position(|row| is_totals_footer(row))
+        .position(|row| row.iter().any(|cell| cell.trim().contains("Total Min =")))
         .and_then(|index| i64::try_from(index).ok().map(|index| index + 1))
+}
+
+/// Where a new data row is inserted, as a 0-based index.
+///
+/// With a footer, the row goes after the last non-empty row above that footer,
+/// so blank padding stays between the data and `Total Min =`. Without a
+/// footer, it goes after the last non-empty row.
+pub fn insert_index(rows: &[Vec<String>]) -> usize {
+    if let Some(footer) = find_footer_row(rows) {
+        let footer_index = usize::try_from(footer - 1).unwrap_or(0);
+        let above = &rows[..footer_index.min(rows.len())];
+        return above
+            .iter()
+            .rposition(|row| !row_is_blank(row))
+            .map(|index| index + 1)
+            .unwrap_or(0)
+            .min(footer_index);
+    }
+    rows.iter()
+        .rposition(|row| !row_is_blank(row))
+        .map(|index| index + 1)
+        .unwrap_or(0)
+}
+
+fn row_is_blank(row: &[String]) -> bool {
+    row.iter().all(|cell| cell.trim().is_empty())
 }
 
 /// Inserting on the footer's current row shifts that footer down by one.
@@ -111,16 +137,6 @@ pub fn data_row_above_footer(footer_row: i64) -> Result<i64, Error> {
     } else {
         Ok(footer_row)
     }
-}
-
-fn is_totals_footer(row: &[String]) -> bool {
-    let text = row
-        .iter()
-        .map(|cell| cell.trim())
-        .filter(|cell| !cell.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    text.contains("Total Min") && text.contains("Total Hr")
 }
 
 #[cfg(test)]
@@ -136,16 +152,30 @@ mod tests {
     }
 
     #[test]
-    fn new_rows_are_inserted_on_the_footer_row() {
+    fn a_new_row_goes_after_the_last_data_row_and_above_blank_padding() {
+        let mut footer = vec![String::new(); 8];
+        footer[5] = "Total Min =".to_string();
         let rows = vec![
             vec!["Date".to_string(), "Subject Line".to_string()],
             vec!["10-19-2026".to_string(), "Campaign_A".to_string()],
             vec![String::new(), String::new()],
-            vec!["Total Min".to_string(), "Total Hr".to_string()],
+            vec![String::new(), String::new()],
+            footer,
         ];
-        assert_eq!(find_footer_row(&rows), Some(4));
-        assert_eq!(data_row_above_footer(4).unwrap(), 4);
-        assert!(data_row_above_footer(1).is_err());
+        assert_eq!(find_footer_row(&rows), Some(5));
+        assert_eq!(insert_index(&rows), 2);
+    }
+
+    #[test]
+    fn a_sheet_without_total_min_appends_after_the_last_data_row() {
+        let rows = vec![
+            vec!["Date".to_string()],
+            vec!["10-01-2026".to_string(), "Existing".to_string()],
+            vec![String::new()],
+        ];
+        assert!(find_footer_row(&rows).is_none());
+        assert_eq!(insert_index(&rows), 2);
+        assert_eq!(insert_index(&[]), 0);
     }
 
     #[test]
@@ -181,8 +211,9 @@ mod tests {
     }
 
     #[test]
-    fn a_single_footer_label_still_counts() {
-        let rows = vec![vec!["Total Min / Total Hr".to_string()]];
-        assert_eq!(find_footer_row(&rows), Some(1));
+    fn total_min_without_the_equals_sign_is_not_a_footer() {
+        let rows = vec![vec!["Total Min".to_string(), "Total Hr".to_string()]];
+        assert!(find_footer_row(&rows).is_none());
+        assert_eq!(insert_index(&rows), 1);
     }
 }

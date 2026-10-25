@@ -368,7 +368,16 @@ fn cell_values(values: &[String; 12]) -> Vec<serde_json::Value> {
         .iter()
         .enumerate()
         .map(|(index, value)| {
-            let mut cell = json!({ "userEnteredValue": { "stringValue": value } });
+            // Column H has to be a number. A text "5" sits inside SUM(H2:H4)
+            // but Sheets skips it, so the footer total never changes.
+            let mut cell = if index == 7 {
+                match value.parse::<i64>() {
+                    Ok(minutes) => json!({ "userEnteredValue": { "numberValue": minutes } }),
+                    Err(_) => json!({ "userEnteredValue": { "stringValue": value } }),
+                }
+            } else {
+                json!({ "userEnteredValue": { "stringValue": value } })
+            };
             if index == 0 || index == 4 {
                 cell["userEnteredFormat"] = json!({
                     "numberFormat": { "type": "DATE", "pattern": "mm-dd-yyyy" }
@@ -413,6 +422,26 @@ fn safe_google_error(status: u16, body: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minutes_are_written_as_a_number_so_the_footer_can_sum_them() {
+        let cells = cell_values(&[
+            "10-25-2026".into(),
+            "subject".into(),
+            "Completed".into(),
+            "Sanket".into(),
+            "10-25-2026".into(),
+            String::new(),
+            "Facebook".into(),
+            "5".into(),
+            "QA".into(),
+            String::new(),
+            String::new(),
+            "id".into(),
+        ]);
+        assert_eq!(cells[7]["userEnteredValue"]["numberValue"], 5);
+        assert_eq!(cells[1]["userEnteredValue"]["stringValue"], "subject");
+    }
 
     #[test]
     fn a_live_sheet_is_refused() {

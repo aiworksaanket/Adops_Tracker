@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use crate::db::{Database, PendingWrite};
 use crate::error::Error;
 use crate::model::{Entry, PreEdit, COMPLETED_STATUS};
-use crate::sheet::{find_footer_row, format_sheet_date, is_exact_month_tab, month_tab_name};
+use crate::sheet::{format_sheet_date, insert_index, is_exact_month_tab, month_tab_name};
 
 /// One sheet the sync worker can read and update. HTTP stays behind this.
 pub trait SheetPort {
@@ -267,19 +267,14 @@ fn insert_new(
     title: &str,
 ) -> Result<SyncOutcome, Error> {
     let grid = sheet.read_grid(title)?;
-    let Some(footer) = find_footer_row(&grid) else {
-        return Ok(SyncOutcome::NoFooter {
-            entry_id: entry.entry_id.clone(),
-            tab: title.to_string(),
-        });
-    };
-    let index = usize::try_from(footer - 1).map_err(|_| Error::InvalidSheetRow)?;
+    let index = insert_index(&grid);
+    let sheet_row = i64::try_from(index).map_err(|_| Error::InvalidSheetRow)? + 1;
     sheet.insert_row(title, index, row_values(entry))?;
     sheet.ensure_entry_id_header(title)?;
     sheet.hide_entry_id_column(title)?;
     Ok(SyncOutcome::Synced {
         entry_id: entry.entry_id.clone(),
-        sheet_row: footer,
+        sheet_row,
     })
 }
 
@@ -417,7 +412,7 @@ mod tests {
                             header_row(),
                             vec!["10-19-2026".into(), "Already there".into()],
                             vec![String::new(); 12],
-                            vec!["Total Min".into(), "Total Hr".into()],
+                            total_min_row(),
                         ],
                         hidden_entry_id: false,
                     },
@@ -431,6 +426,12 @@ mod tests {
                 .find(|tab| tab.title == title)
                 .ok_or_else(|| Error::Sheet(format!("{title} is not open.")))
         }
+    }
+
+    fn total_min_row() -> Vec<String> {
+        let mut row = vec![String::new(); 12];
+        row[5] = "Total Min =".into();
+        row
     }
 
     fn header_row() -> Vec<String> {
@@ -560,13 +561,13 @@ mod tests {
         let mut sheet = MemorySheet::tracker();
         let now = clock().now;
         let first = flush_pending(&db, &mut sheet, now).unwrap();
-        assert!(matches!(first[0], SyncOutcome::Synced { sheet_row: 4, .. }));
+        assert!(matches!(first[0], SyncOutcome::Synced { sheet_row: 3, .. }));
         let tab = sheet.tab_mut("Oct 2026").unwrap();
-        assert_eq!(tab.rows[3][1], "Phase B Campaign");
-        assert_eq!(tab.rows[3][3], "Sanket");
-        assert_eq!(tab.rows[3][4], "10-19-2026");
-        assert_eq!(tab.rows[3][11], entry.entry_id);
-        assert_eq!(tab.rows[4][0], "Total Min");
+        assert_eq!(tab.rows[2][1], "Phase B Campaign");
+        assert_eq!(tab.rows[2][3], "Sanket");
+        assert_eq!(tab.rows[2][4], "10-19-2026");
+        assert_eq!(tab.rows[2][11], entry.entry_id);
+        assert!(tab.rows[4].iter().any(|cell| cell == "Total Min ="));
         assert!(tab.hidden_entry_id);
         assert_eq!(tab.rows[0][11], "Entry ID");
         assert_eq!(tab.rows.len(), 5);
@@ -575,7 +576,7 @@ mod tests {
         let second = flush_pending(&db, &mut sheet, now).unwrap();
         assert!(matches!(
             second[0],
-            SyncOutcome::Synced { sheet_row: 4, .. }
+            SyncOutcome::Synced { sheet_row: 3, .. }
         ));
         assert_eq!(sheet.tab_mut("Oct 2026").unwrap().rows.len(), 5);
     }
@@ -609,10 +610,10 @@ mod tests {
             crate::outcome::EditOutcome::Saved(_)
         ));
         let tab = sheet.tab_mut("Oct 2026").unwrap();
-        tab.rows[3][11] = "someone-else".into();
+        tab.rows[2][11] = "someone-else".into();
         let outcomes = flush_pending(&db, &mut sheet, clock().now).unwrap();
         assert!(matches!(outcomes[0], SyncOutcome::NeedsReview { .. }));
-        assert_eq!(sheet.tab_mut("Oct 2026").unwrap().rows[3][6], "Facebook");
+        assert_eq!(sheet.tab_mut("Oct 2026").unwrap().rows[2][6], "Facebook");
     }
 
     #[test]
@@ -632,9 +633,9 @@ mod tests {
         assert_eq!(db.rename_associate("Sanket", "Sanket B").unwrap(), 1);
         let outcomes = flush_pending(&db, &mut sheet, clock().now).unwrap();
         assert!(matches!(outcomes[0], SyncOutcome::Synced { .. }));
-        assert_eq!(sheet.tab_mut("Oct 2026").unwrap().rows[3][3], "Sanket B");
+        assert_eq!(sheet.tab_mut("Oct 2026").unwrap().rows[2][3], "Sanket B");
         assert_eq!(
-            sheet.tab_mut("Oct 2026").unwrap().rows[3][11],
+            sheet.tab_mut("Oct 2026").unwrap().rows[2][11],
             entry.entry_id
         );
     }
@@ -646,11 +647,7 @@ mod tests {
         flush_pending(&db, &mut sheet, clock().now).unwrap();
         sheet.tabs.push(Tab {
             title: "Nov 2026".into(),
-            rows: vec![
-                header_row(),
-                vec![String::new(); 12],
-                vec!["Total Min".into(), "Total Hr".into()],
-            ],
+            rows: vec![header_row(), vec![String::new(); 12], total_min_row()],
             hidden_entry_id: false,
         });
         let valid = validate_edit(&EditInput {
@@ -669,18 +666,18 @@ mod tests {
         let outcomes = flush_pending(&db, &mut sheet, clock().now).unwrap();
         assert!(matches!(
             outcomes[0],
-            SyncOutcome::Synced { sheet_row: 3, .. }
+            SyncOutcome::Synced { sheet_row: 2, .. }
         ));
         let october = &sheet.tab_mut("Oct 2026").unwrap().rows;
         assert!(october
             .iter()
             .all(|row| row.get(11).map(String::as_str) != Some(entry.entry_id.as_str())));
         let november = &sheet.tab_mut("Nov 2026").unwrap().rows;
-        assert_eq!(november[2][0], "11-01-2026");
-        assert_eq!(november[2][4], "11-01-2026");
-        assert_eq!(november[2][10], "checked");
-        assert_eq!(november[2][11], entry.entry_id);
-        assert_eq!(november[3][0], "Total Min");
+        assert_eq!(november[1][0], "11-01-2026");
+        assert_eq!(november[1][4], "11-01-2026");
+        assert_eq!(november[1][10], "checked");
+        assert_eq!(november[1][11], entry.entry_id);
+        assert!(november[3].iter().any(|cell| cell == "Total Min ="));
     }
 
     #[test]
@@ -704,7 +701,7 @@ mod tests {
         let outcomes = flush_pending(&db, &mut sheet, clock().now).unwrap();
         assert!(matches!(outcomes[0], SyncOutcome::MissingTab { .. }));
         assert_eq!(
-            sheet.tab_mut("Oct 2026").unwrap().rows[3][11],
+            sheet.tab_mut("Oct 2026").unwrap().rows[2][11],
             entry.entry_id
         );
         assert_eq!(db.queued_count().unwrap(), 1);
@@ -717,14 +714,14 @@ mod tests {
         let mut sheet = MemorySheet::tracker();
         flush_pending(&db, &mut sheet, clock().now).unwrap();
         db.queue_sheet_delete(&entry.entry_id).unwrap();
-        sheet.tab_mut("Oct 2026").unwrap().rows[3][11] = "someone-else".into();
+        sheet.tab_mut("Oct 2026").unwrap().rows[2][11] = "someone-else".into();
         let refused = flush_pending(&db, &mut sheet, clock().now).unwrap();
         assert!(matches!(refused[0], SyncOutcome::NeedsReview { .. }));
         assert_eq!(sheet.tab_mut("Oct 2026").unwrap().rows.len(), 5);
         assert!(db.get_entry(&entry.entry_id).unwrap().is_some());
 
         db.retry_needs_review(&entry.entry_id).unwrap();
-        sheet.tab_mut("Oct 2026").unwrap().rows[3][11] = entry.entry_id.clone();
+        sheet.tab_mut("Oct 2026").unwrap().rows[2][11] = entry.entry_id.clone();
         let removed = flush_pending(&db, &mut sheet, clock().now).unwrap();
         assert!(matches!(removed[0], SyncOutcome::Deleted { .. }));
         assert!(sheet
@@ -734,5 +731,31 @@ mod tests {
             .iter()
             .all(|row| { row.get(11).map(String::as_str) != Some(entry.entry_id.as_str()) }));
         assert!(db.get_entry(&entry.entry_id).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_sheet_without_a_footer_appends_after_the_last_data_row() {
+        let (db, entry) = saved_entry();
+        let mut sheet = MemorySheet {
+            tabs: vec![Tab {
+                title: "Oct 2026".into(),
+                rows: vec![
+                    header_row(),
+                    vec!["10-01-2026".into(), "Existing".into()],
+                    vec![String::new(); 12],
+                ],
+                hidden_entry_id: false,
+            }],
+        };
+        let outcomes = flush_pending(&db, &mut sheet, clock().now).unwrap();
+        assert!(matches!(
+            outcomes[0],
+            SyncOutcome::Synced { sheet_row: 3, .. }
+        ));
+        let rows = &sheet.tab_mut("Oct 2026").unwrap().rows;
+        assert_eq!(rows[1][1], "Existing");
+        assert_eq!(rows[2][1], "Phase B Campaign");
+        assert_eq!(rows[2][11], entry.entry_id);
+        assert!(rows[3].iter().all(|cell| cell.is_empty()));
     }
 }
