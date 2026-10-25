@@ -29,7 +29,7 @@ These replace the earlier open items they name.
 | D8 | History. The menu-bar icon opens History beside Settings. It lists this app's entries grouped by work day, newest day first, and in save order within the day. Each entry shows Queued, Synced, or Needs review. Editable fields are Subject Line, Platform, Task Type, Minutes, Notes, and Date. A picked date is the work date; Completed Date is set to the same value. The 6:00 AM cutoff applies to new entries, not to a date chosen in History. |
 | D9 | End-of-day email. Generate it from the menu-bar icon and from History for the current work day, using the 6:00 AM cutoff. Do not send it. Platform headings use the stored Platform value. QA, Trafficking, and Preview Link QA keep their fixed headings. Every other task type goes in one Additional Tasks section, one line per task, with no further categories. |
 | D10 | Installers. Windows 10 and 11, 64-bit. macOS 12 Monterey or later, Apple Silicon and Intel. Builds are unsigned. The Mac disk image is built on a Mac. The Windows NSIS installer and MSI are built by GitHub Actions on `windows-latest`. No signing certificate and no service account key are in the workflow or the installer. A clean launch opens Settings until the associate name, service account email, sheet link, and key are all saved. |
-| Earlier | The app shell is Tauri, with Rust application logic in one codebase. The work day changes at 6:00 AM local time. New sheet rows are inserted after the last non-empty row and above a `Total Min =` footer, when that footer exists. A sheet without that footer still receives the row. Development writes use the test sheet only, until an explicit switch to the live tracker. |
+| Earlier | The app shell is Tauri, with Rust application logic in one codebase. The work day changes at 6:00 AM local time. Each task's time is written in the Mins column. Total Min and Total Hr are not columns. New sheet rows are inserted after the last non-empty row and above a `Total Min =` footer label, when that label exists. A sheet without that label still receives the row. Development writes use the test sheet only, until an explicit switch to the live tracker. |
 
 Test sheet, and the only sheet the app may write to until told otherwise:
 
@@ -241,11 +241,15 @@ Column order:
 | E | Completed Date | Same MM-DD-YYYY value as Date, never blank |
 | F | Number of Ads/LI/AdGroups/Placements | Blank |
 | G | Platform | Yes |
-| H | Mins | Yes |
+| H | Mins | That task's time, as a number |
 | I | Task Type | Yes |
 | J | Format | Blank |
 | K | Notes | Yes, or blank |
 | L | Entry ID | Hidden helper |
+
+There is no Total Min column and no Total Hr column. Column H, headed `Mins`, is the only place a task's time is stored. A save writes that number into the new row's Mins cell. An edit of that task updates the same cell. `Total Min =` and `Total Hr =` are labels on a footer row, usually in column F, with formulas in the Mins column that add those task times. The app never writes `Total Min` or `Total Hr`, and it never shows an alert about those labels.
+
+Row 2 of a month tab is the hand-entered pattern. A new row copies that row's formatting and dropdown validation, then the values are written with `USER_ENTERED`. Date and Completed Date use the same storage as row 2: a real date serial with number format `mm-dd-yyyy` when row 2 is a date, or plain text when row 2 is text. Mins is a number. Number of Ads and Format stay blank. Status, Associate, Platform, and Task Type are written as the exact dropdown option. Matching ignores case and surrounding spaces, then keeps the sheet's spelling, including a trailing space. A value that is not in that column's list is not written. The entry is marked Needs review and the alert names the value. The Platform, Task Type, and associate lists in the app come from those dropdowns and are read again when Settings saves the connection or the key.
 
 Similar-work detection compares subject line, associate, platform, task type, work date, and notes, with minutes as a supporting signal. A match warns and offers Cancel or Save Anyway. It does not reject the save. Matching subject lines alone are not proof of a duplicate. The exact match rule is still open.
 
@@ -261,7 +265,7 @@ A History date change that belongs on another month tab moves the row. The old r
 
 ### 9.2 Footer
 
-The data tab may have blank rows and a footer. The footer is the row that contains `Total Min =`. Insert the new row after the last non-empty row above that footer, so the row stays above the blank padding and the footer. If that footer is missing, append the row after the last non-empty row instead of leaving it queued. Never append below the footer. After a confirmed write, store that sheet row number on the local entry.
+The data tab may have blank rows and a footer row. That footer is the row that contains the label `Total Min =`. The label is not a column, and neither is `Total Hr =`. Insert the new row after the last non-empty row above that label, so the task stays above the blank padding and the footer, inside the Mins sum. The task's own time goes in its Mins cell. If the label is missing, append the row after the last non-empty row. That does not show an alert and does not leave the entry queued. The app never writes `Total Min` or `Total Hr`. Never append below a footer that is already on the sheet. After a confirmed write, store that sheet row number on the local entry.
 
 ### 9.3 Offline queue
 
@@ -406,7 +410,9 @@ Opening the panel, saving, History, editing, and EOD generation work offline.
 - With the network off, a save writes to SQLite, the panel closes, and the entry shows Queued. The UI does not wait on the network.
 - Retries follow 30 seconds, 2 minutes, and 10 minutes, then every 10 minutes. The entry survives a restart.
 - On reconnect, rows reach the sheet in save order, with no duplicate Entry IDs, and then show Synced.
-- New rows land after the last data row and above a `Total Min =` footer. A sheet without that footer still receives the row.
+- New rows land after the last data row and above a `Total Min =` footer label when the sheet already has one. A sheet without that label still receives the row. The app does not write `Total Min` or `Total Hr`, and it does not show an alert about them. Each task's time is in the Mins column, and an edit updates that cell.
+- A new row copies row 2's formatting and dropdowns. Dates match row 2's type. Mins is a number. Dropdown values use the sheet's exact spelling. A value missing from the dropdown is not written and the entry shows Needs review, naming that value.
+- Platform, Task Type, and the associate check use the sheet dropdowns, read again when Settings connects.
 - Rows go to the month tab from D1. A missing tab leaves the entry Queued and shows a warning.
 - Date and Completed Date are MM-DD-YYYY and equal.
 - The Entry ID is in hidden column L and the original 11 columns are intact.

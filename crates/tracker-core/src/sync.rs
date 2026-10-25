@@ -3,14 +3,28 @@ use chrono::{DateTime, Utc};
 use crate::db::{Database, PendingWrite};
 use crate::error::Error;
 use crate::model::{Entry, PreEdit, COMPLETED_STATUS};
-use crate::sheet::{format_sheet_date, insert_index, is_exact_month_tab, month_tab_name};
+use crate::sheet::{
+    format_sheet_date, insert_index, is_exact_month_tab, match_dropdown_option, month_tab_name,
+    sheets_date_serial, RowTemplate, SheetCell, MINS_COLUMN_INDEX,
+};
 
 /// One sheet the sync worker can read and update. HTTP stays behind this.
 pub trait SheetPort {
     fn tab_titles(&mut self) -> Result<Vec<String>, Error>;
     fn read_grid(&mut self, title: &str) -> Result<Vec<Vec<String>>, Error>;
-    fn insert_row(&mut self, title: &str, index: usize, values: [String; 12]) -> Result<(), Error>;
-    fn write_row(&mut self, title: &str, index: usize, values: [String; 12]) -> Result<(), Error>;
+    fn insert_row(
+        &mut self,
+        title: &str,
+        index: usize,
+        values: [SheetCell; 12],
+    ) -> Result<(), Error>;
+    fn write_row(
+        &mut self,
+        title: &str,
+        index: usize,
+        values: [SheetCell; 12],
+    ) -> Result<(), Error>;
+    fn row_template(&mut self, title: &str) -> Result<RowTemplate, Error>;
     fn delete_row(&mut self, title: &str, index: usize) -> Result<(), Error>;
     fn hide_entry_id_column(&mut self, title: &str) -> Result<(), Error>;
     fn ensure_entry_id_header(&mut self, title: &str) -> Result<(), Error>;
@@ -24,10 +38,6 @@ pub enum SyncOutcome {
         sheet_row: i64,
     },
     MissingTab {
-        entry_id: String,
-        tab: String,
-    },
-    NoFooter {
         entry_id: String,
         tab: String,
     },
@@ -54,9 +64,6 @@ impl SyncOutcome {
         match self {
             SyncOutcome::MissingTab { tab, .. } => Some(format!(
                 "{tab} is not in the sheet. These entries stay queued."
-            )),
-            SyncOutcome::NoFooter { tab, .. } => Some(format!(
-                "{tab} has no Total Min / Total Hr footer. These entries stay queued."
             )),
             SyncOutcome::NeedsReview { message, .. } => Some(message.clone()),
             SyncOutcome::Failed { message, .. } | SyncOutcome::Detached { message, .. } => {
@@ -113,6 +120,19 @@ pub fn flush_pending(
     Ok(outcomes)
 }
 
+/// The old footer alert is no longer a sync failure. Clear it and let queued rows retry.
+pub fn dismiss_retired_footer_notice(db: &Database) -> Result<bool, Error> {
+    let Some(notice) = db.sync_notice()? else {
+        return Ok(false);
+    };
+    if !notice.contains("Total Min") && !notice.contains("Total Hr") {
+        return Ok(false);
+    }
+    db.set_sync_notice(None)?;
+    db.release_queued_retries()?;
+    Ok(true)
+}
+
 fn apply(db: &Database, outcome: &SyncOutcome, now: DateTime<Utc>) -> Result<(), Error> {
     match outcome {
         SyncOutcome::Synced {
@@ -120,9 +140,9 @@ fn apply(db: &Database, outcome: &SyncOutcome, now: DateTime<Utc>) -> Result<(),
             sheet_row,
         } => db.mark_synced(entry_id, *sheet_row),
         SyncOutcome::NeedsReview { entry_id, .. } => db.mark_needs_review(entry_id),
-        SyncOutcome::MissingTab { entry_id, .. }
-        | SyncOutcome::NoFooter { entry_id, .. }
-        | SyncOutcome::Failed { entry_id, .. } => db.record_sync_failure(entry_id, now),
+        SyncOutcome::MissingTab { entry_id, .. } | SyncOutcome::Failed { entry_id, .. } => {
+            db.record_sync_failure(entry_id, now)
+        }
         SyncOutcome::Detached { entry_id, .. } => {
             db.clear_sheet_row(entry_id)?;
             db.record_sync_failure(entry_id, now)
@@ -269,7 +289,11 @@ fn insert_new(
     let grid = sheet.read_grid(title)?;
     let index = insert_index(&grid);
     let sheet_row = i64::try_from(index).map_err(|_| Error::InvalidSheetRow)? + 1;
-    sheet.insert_row(title, index, row_values(entry))?;
+    let cells = match sheet_cells(sheet, entry, title)? {
+        Ok(cells) => cells,
+        Err(outcome) => return Ok(outcome),
+    };
+    sheet.insert_row(title, index, cells)?;
     sheet.ensure_entry_id_header(title)?;
     sheet.hide_entry_id_column(title)?;
     Ok(SyncOutcome::Synced {
@@ -323,7 +347,11 @@ fn update_existing(
         }
     }
     let index = usize::try_from(sheet_row - 1).map_err(|_| Error::InvalidSheetRow)?;
-    sheet.write_row(title, index, row_values(entry))?;
+    let cells = match sheet_cells(sheet, entry, title)? {
+        Ok(cells) => cells,
+        Err(outcome) => return Ok(outcome),
+    };
+    sheet.write_row(title, index, cells)?;
     Ok(SyncOutcome::Synced {
         entry_id: entry.entry_id.clone(),
         sheet_row,
@@ -337,22 +365,92 @@ fn review(entry: &Entry, message: &str) -> SyncOutcome {
     }
 }
 
-pub fn row_values(entry: &Entry) -> [String; 12] {
-    let date = format_sheet_date(entry.work_date);
-    [
+fn sheet_cells(
+    sheet: &mut impl SheetPort,
+    entry: &Entry,
+    title: &str,
+) -> Result<Result<[SheetCell; 12], SyncOutcome>, Error> {
+    let template = sheet.row_template(title)?;
+    match prepare_sheet_row(entry, &template) {
+        Ok(cells) => Ok(Ok(cells)),
+        Err(message) => Ok(Err(review(entry, &message))),
+    }
+}
+
+pub fn prepare_sheet_row(entry: &Entry, template: &RowTemplate) -> Result<[SheetCell; 12], String> {
+    let mut problems = Vec::new();
+    let status = require_option(
+        "Status",
+        COMPLETED_STATUS,
+        &template.status_options,
+        &mut problems,
+    );
+    let associate = require_option(
+        "Associate",
+        entry.associate.trim(),
+        &template.associate_options,
+        &mut problems,
+    );
+    let platform = require_option(
+        "Platform",
+        entry.platform.as_str(),
+        &template.platform_options,
+        &mut problems,
+    );
+    let task_type = require_option(
+        "Task Type",
+        entry.task_type.as_str(),
+        &template.task_type_options,
+        &mut problems,
+    );
+    if !problems.is_empty() {
+        return Err(problems.join(" "));
+    }
+    let date_text = format_sheet_date(entry.work_date);
+    let date = if template.dates_are_serials {
+        SheetCell::number(sheets_date_serial(entry.work_date), date_text)
+    } else {
+        SheetCell::text(date_text)
+    };
+    let notes = entry.notes.clone().unwrap_or_default();
+    Ok([
         date.clone(),
-        entry.subject_line.clone(),
-        COMPLETED_STATUS.to_string(),
-        entry.associate.trim().to_string(),
+        SheetCell::text(entry.subject_line.clone()),
+        SheetCell::text(status),
+        SheetCell::text(associate),
         date,
-        String::new(),
-        entry.platform.as_str().to_string(),
-        entry.minutes.to_string(),
-        entry.task_type.as_str().to_string(),
-        String::new(),
-        entry.notes.clone().unwrap_or_default(),
-        entry.entry_id.clone(),
-    ]
+        SheetCell::blank(),
+        SheetCell::text(platform),
+        SheetCell::number(i64::from(entry.minutes), entry.minutes.to_string()),
+        SheetCell::text(task_type),
+        SheetCell::blank(),
+        if notes.is_empty() {
+            SheetCell::blank()
+        } else {
+            SheetCell::text(notes)
+        },
+        SheetCell::text(entry.entry_id.clone()),
+    ])
+}
+
+fn require_option(
+    label: &str,
+    value: &str,
+    options: &[String],
+    problems: &mut Vec<String>,
+) -> String {
+    match match_dropdown_option(value, options) {
+        Some(exact) => exact.to_string(),
+        None => {
+            problems.push(format!("{label} \"{value}\" is not in the sheet dropdown."));
+            String::new()
+        }
+    }
+}
+
+#[cfg(test)]
+fn display_row(cells: &[SheetCell; 12]) -> Vec<String> {
+    cells.iter().map(|cell| cell.display.clone()).collect()
 }
 
 fn entry_id_rows(grid: &[Vec<String>], entry_id: &str) -> Vec<i64> {
@@ -371,7 +469,7 @@ fn entry_id_rows(grid: &[Vec<String>], entry_id: &str) -> Vec<i64> {
 fn fields_match(row: &[String], previous: &PreEdit) -> bool {
     cell(row, 1) == previous.subject_line.trim()
         && cell(row, 6) == previous.platform.as_str()
-        && cell(row, 7) == previous.minutes.to_string()
+        && cell(row, MINS_COLUMN_INDEX) == previous.minutes.to_string()
         && cell(row, 8) == previous.task_type.as_str()
 }
 
@@ -389,6 +487,7 @@ mod tests {
 
     struct MemorySheet {
         tabs: Vec<Tab>,
+        template: RowTemplate,
     }
 
     struct Tab {
@@ -400,6 +499,7 @@ mod tests {
     impl MemorySheet {
         fn tracker() -> Self {
             Self {
+                template: hand_entered_template(),
                 tabs: vec![
                     Tab {
                         title: "Tier - 1 (Oct 2026)".to_string(),
@@ -451,6 +551,28 @@ mod tests {
         ]
     }
 
+    fn hand_entered_template() -> RowTemplate {
+        RowTemplate {
+            dates_are_serials: true,
+            status_options: vec!["Completed".into(), "In Progress".into()],
+            associate_options: vec![
+                "Swapnil".into(),
+                "Virendra".into(),
+                "Sanket ".into(),
+                "Abhijit ".into(),
+                "Himanshu".into(),
+            ],
+            platform_options: crate::Platform::all()
+                .iter()
+                .map(|item| item.as_str().to_string())
+                .collect(),
+            task_type_options: crate::TaskType::all()
+                .iter()
+                .map(|item| item.as_str().to_string())
+                .collect(),
+        }
+    }
+
     impl SheetPort for MemorySheet {
         fn tab_titles(&mut self) -> Result<Vec<String>, Error> {
             Ok(self.tabs.iter().map(|tab| tab.title.clone()).collect())
@@ -464,13 +586,13 @@ mod tests {
             &mut self,
             title: &str,
             index: usize,
-            values: [String; 12],
+            values: [SheetCell; 12],
         ) -> Result<(), Error> {
             let tab = self.tab_mut(title)?;
             if index > tab.rows.len() {
                 return Err(Error::InvalidSheetRow);
             }
-            tab.rows.insert(index, values.to_vec());
+            tab.rows.insert(index, display_row(&values));
             Ok(())
         }
 
@@ -478,12 +600,17 @@ mod tests {
             &mut self,
             title: &str,
             index: usize,
-            values: [String; 12],
+            values: [SheetCell; 12],
         ) -> Result<(), Error> {
             let tab = self.tab_mut(title)?;
             let row = tab.rows.get_mut(index).ok_or(Error::InvalidSheetRow)?;
-            *row = values.to_vec();
+            *row = display_row(&values);
             Ok(())
+        }
+
+        fn row_template(&mut self, title: &str) -> Result<RowTemplate, Error> {
+            let _ = self.tab_mut(title)?;
+            Ok(self.template.clone())
         }
 
         fn delete_row(&mut self, title: &str, index: usize) -> Result<(), Error> {
@@ -564,7 +691,9 @@ mod tests {
         assert!(matches!(first[0], SyncOutcome::Synced { sheet_row: 3, .. }));
         let tab = sheet.tab_mut("Oct 2026").unwrap();
         assert_eq!(tab.rows[2][1], "Phase B Campaign");
-        assert_eq!(tab.rows[2][3], "Sanket");
+        assert_eq!(tab.rows[0][MINS_COLUMN_INDEX], "Mins");
+        assert_eq!(tab.rows[2][MINS_COLUMN_INDEX], "30");
+        assert_eq!(tab.rows[2][3], "Sanket ");
         assert_eq!(tab.rows[2][4], "10-19-2026");
         assert_eq!(tab.rows[2][11], entry.entry_id);
         assert!(tab.rows[4].iter().any(|cell| cell == "Total Min ="));
@@ -582,9 +711,40 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_updates_that_tasks_time_in_the_mins_column() {
+        let (db, entry) = saved_entry();
+        let mut sheet = MemorySheet::tracker();
+        flush_pending(&db, &mut sheet, clock().now).unwrap();
+        let valid = validate_edit(&EditInput {
+            subject_line: "Phase B Campaign".into(),
+            platform: "Facebook".into(),
+            minutes: "45".into(),
+            task_type: "QA".into(),
+            notes: String::new(),
+            work_date: "10-19-2026".into(),
+        })
+        .unwrap();
+        assert!(matches!(
+            db.apply_edit(&entry.entry_id, &valid, true).unwrap(),
+            crate::outcome::EditOutcome::Saved(_)
+        ));
+        flush_pending(&db, &mut sheet, clock().now).unwrap();
+        let rows = &sheet.tab_mut("Oct 2026").unwrap().rows;
+        assert_eq!(rows[0][MINS_COLUMN_INDEX], "Mins");
+        assert_eq!(rows[2][MINS_COLUMN_INDEX], "45");
+        assert!(rows[2]
+            .iter()
+            .all(|cell| !cell.contains("Total Min") && !cell.contains("Total Hr")));
+        assert!(rows[4].iter().any(|cell| cell == "Total Min ="));
+    }
+
+    #[test]
     fn a_missing_month_tab_stays_queued() {
         let (db, _) = saved_entry();
-        let mut sheet = MemorySheet { tabs: Vec::new() };
+        let mut sheet = MemorySheet {
+            tabs: Vec::new(),
+            template: hand_entered_template(),
+        };
         let outcomes = flush_pending(&db, &mut sheet, clock().now).unwrap();
         assert!(matches!(outcomes[0], SyncOutcome::MissingTab { .. }));
         assert_eq!(db.queued_count().unwrap(), 1);
@@ -632,8 +792,12 @@ mod tests {
         assert_eq!(db.count_entries_for_associate("sanket ").unwrap(), 1);
         assert_eq!(db.rename_associate("Sanket", "Sanket B").unwrap(), 1);
         let outcomes = flush_pending(&db, &mut sheet, clock().now).unwrap();
-        assert!(matches!(outcomes[0], SyncOutcome::Synced { .. }));
-        assert_eq!(sheet.tab_mut("Oct 2026").unwrap().rows[2][3], "Sanket B");
+        assert!(matches!(outcomes[0], SyncOutcome::NeedsReview { .. }));
+        assert!(outcomes[0]
+            .notice()
+            .unwrap()
+            .contains("Associate \"Sanket B\" is not in the sheet dropdown."));
+        assert_eq!(sheet.tab_mut("Oct 2026").unwrap().rows[2][3], "Sanket ");
         assert_eq!(
             sheet.tab_mut("Oct 2026").unwrap().rows[2][11],
             entry.entry_id
@@ -737,6 +901,7 @@ mod tests {
     fn a_sheet_without_a_footer_appends_after_the_last_data_row() {
         let (db, entry) = saved_entry();
         let mut sheet = MemorySheet {
+            template: hand_entered_template(),
             tabs: vec![Tab {
                 title: "Oct 2026".into(),
                 rows: vec![
@@ -755,7 +920,72 @@ mod tests {
         let rows = &sheet.tab_mut("Oct 2026").unwrap().rows;
         assert_eq!(rows[1][1], "Existing");
         assert_eq!(rows[2][1], "Phase B Campaign");
+        assert_eq!(rows[2][MINS_COLUMN_INDEX], "30");
         assert_eq!(rows[2][11], entry.entry_id);
+        assert!(rows
+            .iter()
+            .flatten()
+            .all(|cell| cell != "Total Min =" && cell != "Total Hr ="));
         assert!(rows[3].iter().all(|cell| cell.is_empty()));
+        assert!(db.sync_notice().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_prepared_row_uses_the_dropdown_spelling_a_date_serial_and_a_numeric_mins() {
+        let (_db, entry) = saved_entry();
+        let cells = prepare_sheet_row(&entry, &hand_entered_template()).unwrap();
+        assert_eq!(cells[3].display, "Sanket ");
+        assert_eq!(cells[0].number, Some(sheets_date_serial(entry.work_date)));
+        assert_eq!(cells[4].number, cells[0].number);
+        assert_eq!(cells[MINS_COLUMN_INDEX].number, Some(30));
+        assert!(cells[5].display.is_empty());
+        assert!(cells[9].display.is_empty());
+        assert!(cells[2].display == "Completed");
+    }
+
+    #[test]
+    fn a_platform_missing_from_the_dropdown_is_not_written() {
+        let (db, entry) = saved_entry();
+        let mut sheet = MemorySheet::tracker();
+        let mut template = hand_entered_template();
+        template
+            .platform_options
+            .retain(|option| option != "Facebook");
+        sheet.template = template;
+        let outcomes = flush_pending(&db, &mut sheet, clock().now).unwrap();
+        assert!(matches!(outcomes[0], SyncOutcome::NeedsReview { .. }));
+        assert!(outcomes[0]
+            .notice()
+            .unwrap()
+            .contains("Platform \"Facebook\" is not in the sheet dropdown."));
+        assert_eq!(sheet.tab_mut("Oct 2026").unwrap().rows.len(), 4);
+        assert!(
+            db.get_entry(&entry.entry_id).unwrap().unwrap().sync_status
+                == crate::SyncStatus::NeedsReview
+        );
+    }
+
+    #[test]
+    fn a_retired_footer_alert_is_cleared_and_the_task_syncs_into_mins() {
+        let (db, entry) = saved_entry();
+        db.record_sync_failure(&entry.entry_id, clock().now)
+            .unwrap();
+        db.set_sync_notice(Some(
+            "Oct 2026 has no Total Min / Total Hr footer. These entries stay queued.",
+        ))
+        .unwrap();
+        assert!(db.pending_writes(clock().now).unwrap().is_empty());
+        assert!(dismiss_retired_footer_notice(&db).unwrap());
+        assert!(db.sync_notice().unwrap().is_none());
+
+        let mut sheet = MemorySheet::tracker();
+        let outcomes = flush_pending(&db, &mut sheet, clock().now).unwrap();
+        assert!(matches!(outcomes[0], SyncOutcome::Synced { .. }));
+        let row = &sheet.tab_mut("Oct 2026").unwrap().rows[2];
+        assert_eq!(row[MINS_COLUMN_INDEX], "30");
+        assert!(row
+            .iter()
+            .all(|cell| !cell.contains("Total Min") && !cell.contains("Total Hr")));
+        assert!(db.sync_notice().unwrap().is_none());
     }
 }

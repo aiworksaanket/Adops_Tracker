@@ -6,7 +6,9 @@ use zeroize::Zeroizing;
 
 use crate::auth::SHEET_SHARE_INSTRUCTIONS;
 use crate::error::Error;
-use crate::sheet::{is_exact_month_tab, ENTRY_ID_HEADER, TEST_SPREADSHEET_ID};
+use crate::sheet::{
+    is_exact_month_tab, RowTemplate, SheetCell, ENTRY_ID_HEADER, TEST_SPREADSHEET_ID,
+};
 use crate::sync::SheetPort;
 
 const SCOPE: &str = "https://www.googleapis.com/auth/spreadsheets";
@@ -205,6 +207,70 @@ impl GoogleSheet {
         let body = response.text().unwrap_or_default();
         Err(safe_google_error(status, &body))
     }
+
+    fn dropdown_options(&mut self, cell: &serde_json::Value) -> Result<Vec<String>, Error> {
+        let condition = &cell["dataValidation"]["condition"];
+        match condition["type"].as_str() {
+            Some("ONE_OF_LIST") => Ok(condition["values"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item["userEnteredValue"].as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()),
+            Some("ONE_OF_RANGE") => {
+                let raw = condition["values"][0]["userEnteredValue"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_start_matches('=')
+                    .trim_matches('\'');
+                if raw.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let rows = self.values(raw)?;
+                Ok(rows
+                    .into_iter()
+                    .filter_map(|row| row.into_iter().next())
+                    .filter(|value| !value.trim().is_empty())
+                    .collect())
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    fn write_user_entered(
+        &mut self,
+        title: &str,
+        row_number: i64,
+        values: &[SheetCell; 12],
+    ) -> Result<(), Error> {
+        let range = quoted(&format!("{title}!A{row_number}:L{row_number}"));
+        let token = self.token()?.to_string();
+        let response = self
+            .http
+            .put(format!(
+                "https://sheets.googleapis.com/v4/spreadsheets/{}/values/{}?valueInputOption=USER_ENTERED",
+                self.spreadsheet_id,
+                urlencoding::encode(&range)
+            ))
+            .bearer_auth(token)
+            .json(&json!({
+                "range": range,
+                "majorDimension": "ROWS",
+                "values": [user_entered_values(values)]
+            }))
+            .send()
+            .map_err(|_| Error::Sheet("The sheet update did not complete.".into()))?;
+        let status = response.status().as_u16();
+        if status == 200 {
+            return Ok(());
+        }
+        let body = response.text().unwrap_or_default();
+        Err(safe_google_error(status, &body))
+    }
 }
 
 impl SheetPort for GoogleSheet {
@@ -236,34 +302,44 @@ impl SheetPort for GoogleSheet {
         self.values(&format!("{title}!A:L"))
     }
 
-    fn insert_row(&mut self, title: &str, index: usize, values: [String; 12]) -> Result<(), Error> {
+    fn insert_row(
+        &mut self,
+        title: &str,
+        index: usize,
+        values: [SheetCell; 12],
+    ) -> Result<(), Error> {
         let sheet_id = self.sheet_id(title)?;
         let start = i64::try_from(index).map_err(|_| Error::InvalidSheetRow)?;
-        self.batch(json!({
-            "requests": [{
-                "insertDimension": {
-                    "range": {
-                        "sheetId": sheet_id,
-                        "dimension": "ROWS",
-                        "startIndex": start,
-                        "endIndex": start + 1
-                    },
-                    "inheritFromBefore": false
-                }
-            }, {
-                "updateCells": {
-                    "range": {
-                        "sheetId": sheet_id,
-                        "startRowIndex": start,
-                        "endRowIndex": start + 1,
-                        "startColumnIndex": 0,
-                        "endColumnIndex": 12
-                    },
-                    "rows": [{ "values": cell_values(&values) }],
-                    "fields": "userEnteredValue,userEnteredFormat"
-                }
-            }]
-        }))
+        self.batch(json!({ "requests": insert_requests(sheet_id, start) }))?;
+        let row_number = start + 1;
+        self.write_user_entered(title, row_number, &values)
+    }
+
+    fn row_template(&mut self, title: &str) -> Result<RowTemplate, Error> {
+        let raw_range = format!("'{title}'!A2:K2");
+        let range = urlencoding::encode(&raw_range);
+        let raw_fields =
+            "sheets.data.rowData.values(dataValidation,userEnteredValue,userEnteredFormat)";
+        let fields = urlencoding::encode(raw_fields);
+        let url = format!(
+            "https://sheets.googleapis.com/v4/spreadsheets/{}?ranges={range}&includeGridData=true&fields={fields}",
+            self.spreadsheet_id
+        );
+        let payload: serde_json::Value = self.get_json(&url)?;
+        let cells = payload["sheets"][0]["data"][0]["rowData"][0]["values"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let cell = |index: usize| cells.get(index).cloned().unwrap_or(serde_json::Value::Null);
+        let date = cell(0);
+        let completed = cell(4);
+        Ok(RowTemplate {
+            dates_are_serials: is_date_serial(&date) && is_date_serial(&completed),
+            status_options: self.dropdown_options(&cell(2))?,
+            associate_options: self.dropdown_options(&cell(3))?,
+            platform_options: self.dropdown_options(&cell(6))?,
+            task_type_options: self.dropdown_options(&cell(8))?,
+        })
     }
 
     fn delete_row(&mut self, title: &str, index: usize) -> Result<(), Error> {
@@ -283,24 +359,14 @@ impl SheetPort for GoogleSheet {
         }))
     }
 
-    fn write_row(&mut self, title: &str, index: usize, values: [String; 12]) -> Result<(), Error> {
-        let sheet_id = self.sheet_id(title)?;
+    fn write_row(
+        &mut self,
+        title: &str,
+        index: usize,
+        values: [SheetCell; 12],
+    ) -> Result<(), Error> {
         let start = i64::try_from(index).map_err(|_| Error::InvalidSheetRow)?;
-        self.batch(json!({
-            "requests": [{
-                "updateCells": {
-                    "range": {
-                        "sheetId": sheet_id,
-                        "startRowIndex": start,
-                        "endRowIndex": start + 1,
-                        "startColumnIndex": 0,
-                        "endColumnIndex": 12
-                    },
-                    "rows": [{ "values": cell_values(&values) }],
-                    "fields": "userEnteredValue,userEnteredFormat"
-                }
-            }]
-        }))
+        self.write_user_entered(title, start + 1, &values)
     }
 
     fn hide_entry_id_column(&mut self, title: &str) -> Result<(), Error> {
@@ -363,27 +429,57 @@ impl SheetPort for GoogleSheet {
     }
 }
 
-fn cell_values(values: &[String; 12]) -> Vec<serde_json::Value> {
+fn insert_requests(sheet_id: i64, start: i64) -> Vec<serde_json::Value> {
+    let mut requests = vec![json!({
+        "insertDimension": {
+            "range": {
+                "sheetId": sheet_id,
+                "dimension": "ROWS",
+                "startIndex": start,
+                "endIndex": start + 1
+            },
+            "inheritFromBefore": true
+        }
+    })];
+    // Row 2 is the hand-entered template. Copy its format and dropdowns onto the new row.
+    if start > 1 {
+        for paste_type in ["PASTE_FORMAT", "PASTE_DATA_VALIDATION"] {
+            requests.push(json!({
+                "copyPaste": {
+                    "source": {
+                        "sheetId": sheet_id,
+                        "startRowIndex": 1,
+                        "endRowIndex": 2,
+                        "startColumnIndex": 0,
+                        "endColumnIndex": 11
+                    },
+                    "destination": {
+                        "sheetId": sheet_id,
+                        "startRowIndex": start,
+                        "endRowIndex": start + 1,
+                        "startColumnIndex": 0,
+                        "endColumnIndex": 11
+                    },
+                    "pasteType": paste_type,
+                    "pasteOrientation": "NORMAL"
+                }
+            }));
+        }
+    }
+    requests
+}
+
+fn is_date_serial(cell: &serde_json::Value) -> bool {
+    cell["userEnteredValue"]["numberValue"].is_number()
+        && cell["userEnteredFormat"]["numberFormat"]["type"].as_str() == Some("DATE")
+}
+
+fn user_entered_values(values: &[SheetCell; 12]) -> Vec<serde_json::Value> {
     values
         .iter()
-        .enumerate()
-        .map(|(index, value)| {
-            // Column H has to be a number. A text "5" sits inside SUM(H2:H4)
-            // but Sheets skips it, so the footer total never changes.
-            let mut cell = if index == 7 {
-                match value.parse::<i64>() {
-                    Ok(minutes) => json!({ "userEnteredValue": { "numberValue": minutes } }),
-                    Err(_) => json!({ "userEnteredValue": { "stringValue": value } }),
-                }
-            } else {
-                json!({ "userEnteredValue": { "stringValue": value } })
-            };
-            if index == 0 || index == 4 {
-                cell["userEnteredFormat"] = json!({
-                    "numberFormat": { "type": "DATE", "pattern": "mm-dd-yyyy" }
-                });
-            }
-            cell
+        .map(|cell| match cell.number {
+            Some(number) => json!(number),
+            None => json!(cell.display),
         })
         .collect()
 }
@@ -424,23 +520,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn minutes_are_written_as_a_number_so_the_footer_can_sum_them() {
-        let cells = cell_values(&[
-            "10-25-2026".into(),
-            "subject".into(),
-            "Completed".into(),
-            "Sanket".into(),
-            "10-25-2026".into(),
-            String::new(),
-            "Facebook".into(),
-            "5".into(),
-            "QA".into(),
-            String::new(),
-            String::new(),
-            "id".into(),
-        ]);
-        assert_eq!(cells[7]["userEnteredValue"]["numberValue"], 5);
-        assert_eq!(cells[1]["userEnteredValue"]["stringValue"], "subject");
+    fn a_new_row_copies_row_2_and_writes_dates_and_mins_as_numbers() {
+        let requests = insert_requests(9, 2);
+        let rendered = serde_json::to_string(&requests).unwrap();
+        assert!(rendered.contains("\"inheritFromBefore\":true"));
+        assert!(rendered.contains("PASTE_FORMAT"));
+        assert!(rendered.contains("PASTE_DATA_VALIDATION"));
+        assert!(rendered.contains("\"startRowIndex\":1"));
+        let cells = [
+            SheetCell::number(46320, "10-25-2026"),
+            SheetCell::text("subject"),
+            SheetCell::text("Completed"),
+            SheetCell::text("Sanket "),
+            SheetCell::number(46320, "10-25-2026"),
+            SheetCell::blank(),
+            SheetCell::text("Facebook"),
+            SheetCell::number(5, "5"),
+            SheetCell::text("QA"),
+            SheetCell::blank(),
+            SheetCell::blank(),
+            SheetCell::text("id"),
+        ];
+        let values = user_entered_values(&cells);
+        assert_eq!(values[0], 46320);
+        assert_eq!(values[3], "Sanket ");
+        assert_eq!(values[5], "");
+        assert_eq!(values[7], 5);
+        assert_eq!(values[9], "");
     }
 
     #[test]

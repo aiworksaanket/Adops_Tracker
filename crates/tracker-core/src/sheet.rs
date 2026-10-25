@@ -6,6 +6,70 @@ use crate::error::Error;
 pub const ENTRY_ID_COLUMN: &str = "L";
 pub const ENTRY_ID_HEADER: &str = "Entry ID";
 
+/// Column H. Each task's time is stored here. Total Min and Total Hr are footer labels, not columns.
+pub const MINS_COLUMN_INDEX: usize = 7;
+pub const MINS_HEADER: &str = "Mins";
+
+/// One cell written to the sheet. `number` is set for real dates and for Mins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SheetCell {
+    pub display: String,
+    pub number: Option<i64>,
+}
+
+impl SheetCell {
+    pub fn text(value: impl Into<String>) -> Self {
+        Self {
+            display: value.into(),
+            number: None,
+        }
+    }
+
+    pub fn number(value: i64, display: impl Into<String>) -> Self {
+        Self {
+            display: display.into(),
+            number: Some(value),
+        }
+    }
+
+    pub fn blank() -> Self {
+        Self {
+            display: String::new(),
+            number: None,
+        }
+    }
+}
+
+/// Dropdown lists and date storage from the hand-entered template row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowTemplate {
+    pub dates_are_serials: bool,
+    pub status_options: Vec<String>,
+    pub associate_options: Vec<String>,
+    pub platform_options: Vec<String>,
+    pub task_type_options: Vec<String>,
+}
+
+/// The sheet's own spelling, including trailing spaces. Case and surrounding
+/// spaces on the typed value are ignored.
+pub fn match_dropdown_option<'a>(typed: &str, options: &'a [String]) -> Option<&'a str> {
+    let folded = typed.trim();
+    if folded.is_empty() {
+        return None;
+    }
+    options
+        .iter()
+        .find(|option| option.trim().eq_ignore_ascii_case(folded))
+        .map(String::as_str)
+}
+
+/// Google Sheets date serial for a real date. The epoch matches a hand-entered
+/// `mm-dd-yyyy` cell: 2026-10-01 is 46296.
+pub fn sheets_date_serial(date: NaiveDate) -> i64 {
+    let epoch = NaiveDate::from_ymd_opt(1899, 12, 30).expect("epoch");
+    (date - epoch).num_days()
+}
+
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
@@ -142,6 +206,23 @@ pub fn data_row_above_footer(footer_row: i64) -> Result<i64, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dropdown_match_keeps_the_sheet_spelling_including_a_trailing_space() {
+        let options = vec!["Sanket ".to_string(), "Abhijit ".to_string()];
+        assert_eq!(match_dropdown_option("sanket", &options), Some("Sanket "));
+        assert_eq!(
+            match_dropdown_option("  Sanket  ", &options),
+            Some("Sanket ")
+        );
+        assert_eq!(match_dropdown_option("Nope", &options), None);
+    }
+
+    #[test]
+    fn october_first_2026_is_the_hand_entered_date_serial() {
+        let date = NaiveDate::from_ymd_opt(2026, 10, 1).unwrap();
+        assert_eq!(sheets_date_serial(date), 46296);
+    }
 
     #[test]
     fn completed_date_matches_the_work_date() {

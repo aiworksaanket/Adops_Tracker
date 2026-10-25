@@ -2,9 +2,9 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tracker_core::{
-    canonical_associate, format_sheet_date, Clock, DailyLimitOutcome, EditInput, Error, Field,
-    GoogleSheet, LimitBand, Removal, SaveOutcome, SheetPort, SystemClock, TaskInput,
-    DAILY_TARGET_MINUTES, DAILY_WARNING_MINUTES, TEST_SPREADSHEET_ID,
+    format_sheet_date, match_dropdown_option, month_tab_name, Clock, DailyLimitOutcome, EditInput,
+    Error, Field, GoogleSheet, LimitBand, Removal, RowTemplate, SaveOutcome, SheetPort,
+    SystemClock, TaskInput, DAILY_TARGET_MINUTES, DAILY_WARNING_MINUTES, TEST_SPREADSHEET_ID,
 };
 use zeroize::Zeroize;
 
@@ -37,8 +37,8 @@ pub struct SessionDto {
     band: &'static str,
     warning_minutes: i64,
     target_minutes: i64,
-    platforms: Vec<&'static str>,
-    task_types: Vec<&'static str>,
+    platforms: Vec<String>,
+    task_types: Vec<String>,
     entries: Vec<EntryDto>,
     notice: Option<String>,
     email: Option<String>,
@@ -101,6 +101,7 @@ pub fn session(state: State<'_, AppState>) -> SessionDto {
         })
         .collect();
     let (email, sheet_link, key_saved) = connection_snapshot(&state);
+    let choices = template_for_session(&state);
     let notice = tracker.database().sync_notice().ok().flatten().or_else(|| {
         if email.is_none() || sheet_link.is_none() || !key_saved {
             Some(
@@ -120,14 +121,14 @@ pub fn session(state: State<'_, AppState>) -> SessionDto {
         band: band_name(summary.band),
         warning_minutes: DAILY_WARNING_MINUTES,
         target_minutes: DAILY_TARGET_MINUTES,
-        platforms: tracker_core::Platform::all()
-            .iter()
-            .map(|item| item.as_str())
-            .collect(),
-        task_types: tracker_core::TaskType::all()
-            .iter()
-            .map(|item| item.as_str())
-            .collect(),
+        platforms: choices
+            .as_ref()
+            .map(|template| template.platform_options.clone())
+            .unwrap_or_default(),
+        task_types: choices
+            .as_ref()
+            .map(|template| template.task_type_options.clone())
+            .unwrap_or_default(),
         entries,
         notice,
         email,
@@ -319,9 +320,14 @@ pub fn save_connection(
         .credentials
         .lock()
         .map_err(|_| "The connection could not be saved.".to_string())?;
-    credentials
+    let saved = credentials
         .save_connection(&email, &sheet_link)
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string());
+    drop(credentials);
+    if saved.is_ok() {
+        clear_sheet_choices(&state);
+    }
+    saved
 }
 
 #[tauri::command]
@@ -334,6 +340,9 @@ pub fn store_key(state: State<'_, AppState>, mut key_json: String) -> Result<(),
         credentials.store_key(&key_json)
     };
     key_json.zeroize();
+    if result.is_ok() {
+        clear_sheet_choices(&state);
+    }
     result.map_err(|error| error.to_string())
 }
 
@@ -366,13 +375,57 @@ fn lookup_associate(state: &AppState, trimmed: &str) -> Lookup {
         Err(error) => return Lookup::Unchecked(error.to_string()),
     };
     drop(key);
-    let names = match sheet.associate_values() {
-        Ok(names) => names,
+    let tab = month_tab_name(SystemClock.work_date());
+    let template = match sheet.row_template(&tab) {
+        Ok(template) => template,
         Err(error) => return Lookup::Unchecked(error.to_string()),
     };
-    match canonical_associate(trimmed, &names) {
+    remember_sheet_choices(state, template.clone());
+    match match_dropdown_option(trimmed, &template.associate_options) {
         Some(name) => Lookup::Matched(name.to_string()),
         None => Lookup::Missing,
+    }
+}
+
+fn template_for_session(state: &AppState) -> Option<RowTemplate> {
+    if let Ok(choices) = state.sheet_choices.lock() {
+        if let Some(template) = choices.clone() {
+            return Some(template);
+        }
+    }
+    let template = fetch_template(state)?;
+    remember_sheet_choices(state, template.clone());
+    Some(template)
+}
+
+fn fetch_template(state: &AppState) -> Option<RowTemplate> {
+    let key = {
+        let Ok(mut credentials) = state.credentials.lock() else {
+            return None;
+        };
+        let Ok(Some(spreadsheet_id)) = credentials.spreadsheet_id() else {
+            return None;
+        };
+        if spreadsheet_id != TEST_SPREADSHEET_ID {
+            return None;
+        }
+        credentials.load_key().ok()?
+    };
+    let mut sheet = GoogleSheet::connect(TEST_SPREADSHEET_ID, key.expose()).ok()?;
+    drop(key);
+    let tab = month_tab_name(SystemClock.work_date());
+    sheet.row_template(&tab).ok()
+}
+
+fn remember_sheet_choices(state: &AppState, template: RowTemplate) {
+    if let Ok(mut choices) = state.sheet_choices.lock() {
+        *choices = Some(template);
+    }
+}
+
+fn clear_sheet_choices(state: &AppState) {
+    if let Ok(mut choices) = state.sheet_choices.lock() {
+        *choices = None;
     }
 }
 

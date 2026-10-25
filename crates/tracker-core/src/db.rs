@@ -487,6 +487,17 @@ impl Database {
         self.get_setting(SETTING_NOTICE)
     }
 
+    /// Queued rows become due immediately. Used when a retired alert had delayed them.
+    pub fn release_queued_retries(&self) -> Result<(), Error> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE entries SET next_retry_at = NULL WHERE sync_status = 'queued'",
+                [],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn mark_synced(&self, entry_id: &str, sheet_row: i64) -> Result<(), Error> {
         if sheet_row <= 0 {
             return Err(Error::InvalidSheetRow);

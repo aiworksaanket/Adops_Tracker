@@ -1,12 +1,14 @@
 use std::sync::Mutex;
 
 use tracker_core::{
-    system_secret_store, AppPaths, Credentials, Database, SystemClock, SystemSecretStore, Tracker,
+    system_secret_store, AppPaths, Credentials, Database, RowTemplate, SystemClock,
+    SystemSecretStore, Tracker,
 };
 
 pub struct AppState {
     pub tracker: Tracker<SystemClock>,
     pub credentials: Mutex<Credentials<SystemSecretStore>>,
+    pub sheet_choices: Mutex<Option<RowTemplate>>,
 }
 
 impl AppState {
@@ -18,6 +20,7 @@ impl AppState {
         Ok(Self {
             tracker: Tracker::open(database),
             credentials: Mutex::new(credentials),
+            sheet_choices: Mutex::new(None),
         })
     }
 }

@@ -20,7 +20,7 @@ https://docs.google.com/spreadsheets/d/1aMmpasd-bkrd7Clrtd5hHcbTkIqnOcDj1QY_N0p5
 - [ ] Copy one subject line, press Shift+Z, and the panel opens with that subject.
 - [ ] Choose a platform, a task type, and minutes, then save.
 - [ ] The panel closes. Reopen it and the entry shows Queued, then Synced after the sheet accepts it.
-- [ ] On the test sheet, the row is on the work day's month tab, above the Total Min / Total Hr footer. Date and Completed Date match, as MM-DD-YYYY. Column L has the Entry ID and is hidden.
+- [ ] On the test sheet, the row is on the work day's month tab and matches the hand-entered row's dropdown chips, date format, and alignment. The task time is a number in the Mins column. Date and Completed Date are real dates shown as MM-DD-YYYY. Column L has the Entry ID and is hidden. The app does not write Total Min or Total Hr.
 
 ## DPAPI key survives a restart
 

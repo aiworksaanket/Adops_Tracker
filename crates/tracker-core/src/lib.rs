@@ -1,7 +1,9 @@
 //! Local-first core for AdOps Work Tracker.
 //!
 //! Windows and macOS share this crate. The Tauri shell is a later phase.
-//! Sheet writes insert after the last data row, above a `Total Min =` footer. Date and
+//! Each task's time is written in the Mins column. Total Min and Total Hr are
+//! footer labels, not columns. Sheet writes insert after the last data row,
+//! above a `Total Min =` footer label. Date and
 //! Completed Date are MM-DD-YYYY and equal. The month tab is `Mon YYYY`,
 //! for example `Oct 2026`. The Entry ID goes in hidden column L.
 
@@ -49,9 +51,10 @@ pub use outcome::{EditOutcome, SaveOutcome};
 pub use paths::AppPaths;
 pub use sheet::{
     canonical_associate, data_row_above_footer, find_footer_row, format_sheet_date, insert_index,
-    is_exact_month_tab, month_tab_name, tracker_dates, TrackerDates, ENTRY_ID_COLUMN,
-    ENTRY_ID_HEADER, TEST_SPREADSHEET_ID,
+    is_exact_month_tab, match_dropdown_option, month_tab_name, sheets_date_serial, tracker_dates,
+    RowTemplate, SheetCell, TrackerDates, ENTRY_ID_COLUMN, ENTRY_ID_HEADER, MINS_COLUMN_INDEX,
+    MINS_HEADER, TEST_SPREADSHEET_ID,
 };
-pub use sync::{flush_pending, SheetPort, SyncOutcome};
+pub use sync::{dismiss_retired_footer_notice, flush_pending, SheetPort, SyncOutcome};
 pub use tracker::{App, DaySummary, HistoryDay, Removal, Tracker};
 pub use validation::{EditInput, Field, FieldError, TaskInput, ValidationFailure};
