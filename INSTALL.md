@@ -44,3 +44,13 @@ Use `AdOps Work Tracker_0.1.0_x64-setup.exe` from the GitHub Actions artifact na
 The menu-bar icon opens the panel, History, the end-of-day summary, and Settings. Shift+Z opens the panel from the clipboard. The end-of-day summary can be copied. The app does not send email.
 
 Quit from the menu bar. Closing the window only hides it.
+
+## Signing later
+
+These builds stay unsigned until you decide to pay for signing. Prices move, so treat the figures as the usual public range.
+
+Apple: the Developer Program is $99 USD per year. That membership is what issues a Developer ID Application certificate. The disk image then has to be notarized with Apple's notary tool. A free Apple ID cannot do that. The Enterprise program is $299 per year and is not required for this app.
+
+Windows: an organization-validated Authenticode certificate is commonly about $130 to $530 per year. Since June 2023 the private key has to sit on a hardware token or a cloud HSM, and a token is often a few hundred dollars on top. The certificate replaces "Unknown publisher" with your name. SmartScreen's reputation check is separate and does not clear on the first signed install.
+
+Neither certificate, token, nor Apple notarization key goes in this repo or in the GitHub workflow.
