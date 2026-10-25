@@ -349,7 +349,13 @@ function setupIncomplete(current: Session | null): boolean {
   if (!current) {
     return true;
   }
-  return !current.associate || !current.email || !current.sheet_link || !current.key_saved;
+  const filled = (value: string | null) => Boolean(value && value.trim());
+  return (
+    !filled(current.associate) ||
+    !filled(current.email) ||
+    !filled(current.sheet_link) ||
+    !current.key_saved
+  );
 }
 
 function showEntry(): void {

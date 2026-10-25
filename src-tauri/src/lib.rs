@@ -8,7 +8,7 @@ use tauri::tray::TrayIconBuilder;
 use tauri::{Emitter, Manager, WindowEvent};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
-use tracker_core::{parse_clipboard, KeyStatus, ParsedClipboard};
+use tracker_core::{launch_needs_settings, parse_clipboard, KeyStatus, ParsedClipboard};
 
 use crate::state::AppState;
 
@@ -96,26 +96,15 @@ pub fn run() {
 }
 
 fn setup_incomplete(state: &AppState) -> bool {
-    if state.tracker.associate_name().ok().flatten().is_none() {
-        return true;
-    }
     let Ok(mut credentials) = state.credentials.lock() else {
         return true;
     };
-    let email_missing = credentials
-        .service_account_email()
-        .ok()
-        .flatten()
-        .filter(|email| !email.trim().is_empty())
-        .is_none();
-    let link_missing = credentials
-        .sheet_link()
-        .ok()
-        .flatten()
-        .filter(|link| !link.trim().is_empty())
-        .is_none();
-    let key_missing = credentials.key_status().ok() != Some(KeyStatus::Available);
-    email_missing || link_missing || key_missing
+    launch_needs_settings(
+        state.tracker.associate_name().ok().flatten().as_deref(),
+        credentials.service_account_email().ok().flatten().as_deref(),
+        credentials.sheet_link().ok().flatten().as_deref(),
+        credentials.key_status().ok() == Some(KeyStatus::Available),
+    )
 }
 
 fn open_from_shortcut(app: &tauri::AppHandle) {
