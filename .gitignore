@@ -14,3 +14,4 @@ dist
 service-account*.json
 *-[0-9a-f]*.json
 .adops-test/
+.impeccable/

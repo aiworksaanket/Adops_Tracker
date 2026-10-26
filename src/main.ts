@@ -150,7 +150,6 @@ root.innerHTML = `
       <div class="date-pill" id="work-date" data-tauri-drag-region="false" aria-label="Work day">
         <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><rect x="2.25" y="3.25" width="11.5" height="10.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M2.25 6.5h11.5M5 2v2.5M11 2v2.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
         <span id="work-date-label"></span>
-        <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
       </div>
       <div class="header-tools">
         <button class="header-tool" id="show-summary" type="button" aria-label="Summary" title="Summary (Shift + S)" data-tauri-drag-region="false">
@@ -180,25 +179,32 @@ root.innerHTML = `
     <div class="success" id="success" aria-live="polite">Saved</div>
     <div class="actions" id="actions"></div>
       <section class="settings" id="settings">
+      <div class="settings-scroll">
       <p id="setup-note" hidden></p>
-      <label class="field">Associate name
-        <input id="associate-name" autocomplete="name" spellcheck="false" />
-      </label>
-      <p class="error" id="associate-message" hidden></p>
-      <div class="row-actions" id="associate-actions"></div>
-      <label class="field">Service account email
-        <input id="account-email" autocomplete="off" spellcheck="false" />
-      </label>
-      <label class="field">Google Sheet link
-        <input id="sheet-link" autocomplete="off" spellcheck="false" />
-      </label>
-      <div class="key-row">
-        <p id="key-status"></p>
-        <button class="secondary" id="replace-key" type="button">Replace key</button>
-      </div>
-      <label class="field" id="key-field" hidden>New service account key
-        <textarea id="account-key" spellcheck="false" autocomplete="off" placeholder="Paste a new JSON key. The saved key is never shown."></textarea>
-      </label>
+      <section class="settings-group" aria-labelledby="settings-associate">
+        <h2 id="settings-associate">Associate</h2>
+        <label class="field"><span>Associate name</span>
+          <input id="associate-name" autocomplete="name" spellcheck="false" />
+        </label>
+        <p class="error" id="associate-message" hidden></p>
+        <div class="row-actions" id="associate-actions"></div>
+      </section>
+      <section class="settings-group" aria-labelledby="settings-sheet">
+        <h2 id="settings-sheet">Google Sheet</h2>
+        <label class="field"><span>Service account email</span>
+          <input id="account-email" autocomplete="off" spellcheck="false" />
+        </label>
+        <label class="field"><span>Google Sheet link</span>
+          <input id="sheet-link" autocomplete="off" spellcheck="false" />
+        </label>
+        <div class="key-row">
+          <p id="key-status"></p>
+          <button class="secondary" id="replace-key" type="button">Replace key</button>
+        </div>
+        <label class="field" id="key-field" hidden><span>New service account key</span>
+          <textarea id="account-key" spellcheck="false" autocomplete="off" placeholder="Paste a new JSON key. The saved key is never shown."></textarea>
+        </label>
+      </section>
       <fieldset class="theme-choice">
         <legend>Theme</legend>
         <label><input type="radio" name="theme" value="system" /> System</label>
@@ -206,17 +212,20 @@ root.innerHTML = `
         <label><input type="radio" name="theme" value="dark" /> Dark</label>
       </fieldset>
       <p id="share-note"></p>
-      <p id="settings-status" hidden></p>
-      <button class="primary" id="save-connection" type="button">Save</button>
+      </div>
+      <div class="settings-footer">
+        <p id="settings-status" hidden></p>
+        <button class="primary" id="save-connection" type="button">Save</button>
+      </div>
     </section>
     <section class="history" id="history"></section>
     <section class="eod" id="eod">
       <p id="eod-date"></p>
       <p class="warn" id="eod-notice" hidden></p>
-      <label class="field">Subject
+      <label class="field"><span>Subject</span>
         <textarea id="eod-subject" rows="2" spellcheck="false"></textarea>
       </label>
-      <label class="field">Body
+      <label class="field"><span>Body</span>
         <textarea id="eod-body" rows="16" spellcheck="true"></textarea>
       </label>
       <p id="eod-status"></p>
@@ -808,9 +817,7 @@ function iconAction(label: string, path: string, tone: "edit" | "delete", onClic
 function platformIcon(platform: string): SVGSVGElement {
   const name = platform.trim().toLowerCase();
   if (name === "facebook") {
-    const icon = miniIcon(FACEBOOK_ICON);
-    icon.classList.add("brand-facebook");
-    return icon;
+    return miniIcon(FACEBOOK_ICON);
   }
   if (name === "youtube") {
     return miniIcon(PLAY_ICON);
