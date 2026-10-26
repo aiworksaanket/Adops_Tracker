@@ -190,7 +190,7 @@ impl GoogleSheet {
         #[derive(Deserialize)]
         struct ValueRange {
             #[serde(default)]
-            values: Vec<Vec<String>>,
+            values: Vec<Vec<serde_json::Value>>,
         }
         let url = format!(
             "https://sheets.googleapis.com/v4/spreadsheets/{}/values/{}?valueRenderOption={render}",
@@ -198,7 +198,7 @@ impl GoogleSheet {
             urlencoding::encode(&quoted(range))
         );
         let parsed: ValueRange = self.get_json(&url)?;
-        Ok(parsed.values)
+        Ok(rows_from_values(parsed.values))
     }
 
     fn batch(&mut self, body: serde_json::Value) -> Result<(), Error> {
@@ -717,6 +717,31 @@ fn user_entered_values(values: &[SheetCell; 12]) -> Vec<serde_json::Value> {
         .collect()
 }
 
+fn rows_from_values(values: Vec<Vec<serde_json::Value>>) -> Vec<Vec<String>> {
+    values
+        .into_iter()
+        .map(|row| row.into_iter().map(|cell| json_cell(&cell)).collect())
+        .collect()
+}
+
+fn json_cell(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Number(number) => {
+            if let Some(whole) = number.as_i64() {
+                whole.to_string()
+            } else if let Some(whole) = number.as_u64() {
+                whole.to_string()
+            } else {
+                number.to_string()
+            }
+        }
+        serde_json::Value::Bool(flag) => flag.to_string(),
+        serde_json::Value::Null => String::new(),
+        other => other.as_str().unwrap_or("").to_string(),
+    }
+}
+
 fn quoted(range: &str) -> String {
     let (title, cells) = range.rsplit_once('!').unwrap_or((range, "A:L"));
     format!("'{}'!{cells}", title.replace('\'', "''"))
@@ -767,6 +792,22 @@ mod tests {
         assert!(is_date_cell(&filled));
         assert!(is_date_cell(&empty));
         assert!(!is_date_cell(&text));
+    }
+
+    #[test]
+    fn a_formula_grid_keeps_numbers_and_formulas() {
+        let body = r#"{"values":[["10-26-2026","Campaign","Done","Sanket","10-26-2026","", "Meta",40,"Optimization","","", "entry-1"],[null,null,null,null,null,null,null,"=SUM(H2:H6)"]]}"#;
+        let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+        let values = parsed["values"].as_array().cloned().unwrap();
+        let rows = rows_from_values(
+            values
+                .into_iter()
+                .map(|row| row.as_array().cloned().unwrap_or_default())
+                .collect(),
+        );
+        assert_eq!(rows[0][7], "40");
+        assert_eq!(rows[1][7], "=SUM(H2:H6)");
+        assert_eq!(rows[0][0], "10-26-2026");
     }
 
     #[test]

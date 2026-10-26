@@ -45,6 +45,13 @@ pub fn run() {
             app.manage(opened);
 
             if let Some(window) = app.get_webview_window("panel") {
+                let _ = window.set_shadow(false);
+                let _ = window.set_effects(None::<tauri::utils::config::WindowEffectsConfig>);
+                if let Ok(icon) =
+                    tauri::image::Image::from_bytes(include_bytes!("../icons/128x128.png"))
+                {
+                    let _ = window.set_icon(icon);
+                }
                 let hidden = window.clone();
                 window.on_window_event(move |event| match event {
                     WindowEvent::CloseRequested { api, .. } => {
@@ -81,7 +88,10 @@ pub fn run() {
                     "quit" => app.exit(0),
                     _ => {}
                 });
-            if let Some(icon) = app.default_window_icon() {
+            if let Ok(icon) = tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))
+            {
+                tray = tray.icon(icon);
+            } else if let Some(icon) = app.default_window_icon() {
                 tray = tray.icon(icon.clone());
             }
             tray.build(app)?;

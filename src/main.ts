@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { currentMonitor, getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
-import appIconUrl from "../src-tauri/icons/32x32.png";
+import appIconUrl from "../src-tauri/icons/128x128.png";
 import "./styles.css";
 
 interface LogEntry {
@@ -107,14 +107,42 @@ let saving = false;
 let success = false;
 let shortcutNote = "";
 let historyDays: HistoryDay[] = [];
+let historyDate = "";
+let currentView: "entry" | "history" | "settings" | "eod" = "entry";
 let editingId = "";
 let confirmingDeleteId = "";
 let historyNote = "";
 const historyErrors = new Map<string, string>();
 
+type ThemeChoice = "system" | "light" | "dark";
+const THEME_KEY = "adops-theme";
+const themeQuery = window.matchMedia("(prefers-color-scheme: dark)");
+
+function storedTheme(): ThemeChoice {
+  const value = localStorage.getItem(THEME_KEY);
+  return value === "light" || value === "dark" ? value : "system";
+}
+
+function applyTheme(choice: ThemeChoice): void {
+  const dark = choice === "dark" || (choice === "system" && themeQuery.matches);
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+  localStorage.setItem(THEME_KEY, choice);
+}
+
+themeQuery.addEventListener("change", () => {
+  if (storedTheme() === "system") {
+    applyTheme("system");
+  }
+});
+
+applyTheme(storedTheme());
+
 root.innerHTML = `
   <section class="panel" id="panel">
     <header data-tauri-drag-region="deep">
+      <button class="header-tool back-button" id="back" type="button" aria-label="Back" title="Back" data-tauri-drag-region="false">
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M15 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
       <div class="brand">
         <img class="app-icon" src="${appIconUrl}" alt="" width="28" height="28" />
         <h1 id="panel-title">Work Log</h1>
@@ -123,6 +151,17 @@ root.innerHTML = `
         <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><rect x="2.25" y="3.25" width="11.5" height="10.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M2.25 6.5h11.5M5 2v2.5M11 2v2.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
         <span id="work-date-label"></span>
         <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </div>
+      <div class="header-tools">
+        <button class="header-tool" id="show-summary" type="button" aria-label="Summary" title="Summary (Shift + S)" data-tauri-drag-region="false">
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M7 3.5h6.2L18 8.2V19a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 6 19V5A1.5 1.5 0 0 1 7.5 3.5H7z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M13 3.8V8h4.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8.5 12.2h5.2M8.5 15.4h3.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M17.6 2.2l.45 1.25 1.25.45-1.25.45-.45 1.25-.45-1.25-1.25-.45 1.25-.45.45-1.25z" fill="currentColor"/></svg>
+        </button>
+        <button class="header-tool" id="show-history" type="button" aria-label="History" title="History" data-tauri-drag-region="false">
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M3 3v5h5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 7v5l4 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <button class="header-tool" id="show-settings" type="button" aria-label="Settings" title="Settings" data-tauri-drag-region="false">
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7z" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M19.4 13.1a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V19a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H4a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H10a1.7 1.7 0 0 0 1-1.5V4a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V10c.3.7.9 1.2 1.6 1.3H20a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1.1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
+        </button>
       </div>
       <div class="window-buttons">
         <button class="icon-button" id="minimize" type="button" aria-label="Minimize" data-tauri-drag-region="false">
@@ -133,6 +172,7 @@ root.innerHTML = `
         </button>
       </div>
     </header>
+    <div class="stage" id="stage">
     <div class="summary" id="summary"></div>
     <div class="notice" id="notice"></div>
     <div class="today" id="today"></div>
@@ -152,12 +192,22 @@ root.innerHTML = `
       <label class="field">Google Sheet link
         <input id="sheet-link" autocomplete="off" spellcheck="false" />
       </label>
-      <label class="field">Service account key
-        <textarea id="account-key" spellcheck="false" placeholder="Paste the JSON key once. It is stored in the Keychain and is not shown again."></textarea>
+      <div class="key-row">
+        <p id="key-status"></p>
+        <button class="secondary" id="replace-key" type="button">Replace key</button>
+      </div>
+      <label class="field" id="key-field" hidden>New service account key
+        <textarea id="account-key" spellcheck="false" autocomplete="off" placeholder="Paste a new JSON key. The saved key is never shown."></textarea>
       </label>
-      <p id="key-status"></p>
+      <fieldset class="theme-choice">
+        <legend>Theme</legend>
+        <label><input type="radio" name="theme" value="system" /> System</label>
+        <label><input type="radio" name="theme" value="light" /> Light</label>
+        <label><input type="radio" name="theme" value="dark" /> Dark</label>
+      </fieldset>
       <p id="share-note"></p>
-      <button class="primary" id="save-connection" type="button">Save connection</button>
+      <p id="settings-status" hidden></p>
+      <button class="primary" id="save-connection" type="button">Save</button>
     </section>
     <section class="history" id="history"></section>
     <section class="eod" id="eod">
@@ -175,6 +225,7 @@ root.innerHTML = `
         <button class="primary" id="copy-body" type="button">Copy body</button>
       </div>
     </section>
+    </div>
   </section>
 `;
 
@@ -191,7 +242,13 @@ const accountEmail = required<HTMLInputElement>("#account-email");
 const sheetLink = required<HTMLInputElement>("#sheet-link");
 const accountKey = required<HTMLTextAreaElement>("#account-key");
 const keyStatus = required<HTMLElement>("#key-status");
+const keyField = required<HTMLElement>("#key-field");
+const replaceKey = required<HTMLButtonElement>("#replace-key");
+const settingsStatus = required<HTMLElement>("#settings-status");
 const shareNote = required<HTMLElement>("#share-note");
+const summaryButton = required<HTMLButtonElement>("#show-summary");
+const historyButton = required<HTMLButtonElement>("#show-history");
+const settingsButton = required<HTMLButtonElement>("#show-settings");
 const notice = required<HTMLElement>("#notice");
 const setupNote = required<HTMLElement>("#setup-note");
 const history = required<HTMLElement>("#history");
@@ -203,6 +260,54 @@ const eodStatus = required<HTMLElement>("#eod-status");
 const tasks = required<HTMLElement>("#tasks");
 const actions = required<HTMLElement>("#actions");
 
+required<HTMLButtonElement>("#back").addEventListener("click", () => {
+  showEntry();
+  paint();
+});
+summaryButton.addEventListener("click", () => {
+  void openEod();
+});
+historyButton.addEventListener("click", () => {
+  void openHistory();
+});
+settingsButton.addEventListener("click", () => {
+  void openSettings();
+});
+replaceKey.addEventListener("click", () => {
+  keyField.hidden = false;
+  accountKey.value = "";
+  accountKey.focus();
+});
+document.querySelectorAll<HTMLInputElement>('input[name="theme"]').forEach((input) => {
+  input.addEventListener("change", () => {
+    if (input.checked && (input.value === "system" || input.value === "light" || input.value === "dark")) {
+      applyTheme(input.value);
+    }
+  });
+});
+document.querySelector("header")?.addEventListener("pointerdown", () => {
+  finishWindowSize();
+});
+window.addEventListener("keydown", (event) => {
+  if (event.repeat || event.isComposing) {
+    return;
+  }
+  if (event.key !== "s" && event.key !== "S") {
+    return;
+  }
+  if (!event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) {
+    return;
+  }
+  const target = event.target;
+  if (
+    target instanceof HTMLElement &&
+    target.closest("input, textarea, select, [contenteditable='true']")
+  ) {
+    return;
+  }
+  event.preventDefault();
+  void openEod();
+});
 required<HTMLButtonElement>("#minimize").addEventListener("click", () => {
   void closePanel();
 });
@@ -218,7 +323,7 @@ document.addEventListener("keydown", (event) => {
 });
 
 required<HTMLButtonElement>("#save-connection").addEventListener("click", () => {
-  void saveConnection();
+  void saveSettings();
 });
 required<HTMLButtonElement>("#copy-subject").addEventListener("click", () => {
   void copyEod("subject");
@@ -386,18 +491,26 @@ function setupIncomplete(current: Session | null): boolean {
 function showEntry(): void {
   panel.classList.remove("is-settings", "is-history", "is-eod");
   panelTitle.textContent = "Work Log";
+  setHeaderMode("entry");
+  revealView("entry");
 }
 
 async function openSettings(): Promise<void> {
   panel.classList.add("is-settings");
   panel.classList.remove("is-history", "is-eod", "is-success", "is-closing");
   panelTitle.textContent = "Settings";
+  setHeaderMode("settings");
+  revealView("settings");
   await refreshSession();
   associateName.value = session?.associate ?? "";
   accountEmail.value = session?.email ?? "";
   sheetLink.value = session?.sheet_link ?? "";
   accountKey.value = "";
-  keyStatus.textContent = session?.key_saved ? "Key saved in the Keychain." : "No key saved yet.";
+  keyField.hidden = true;
+  paintKeyStatus();
+  selectTheme(storedTheme());
+  settingsStatus.hidden = true;
+  settingsStatus.textContent = "";
   shareNote.textContent = session?.share_instructions ?? "";
   const firstRun = setupIncomplete(session);
   setupNote.hidden = !firstRun;
@@ -413,9 +526,6 @@ async function openSettings(): Promise<void> {
 function renderAssociateActions(mode: "save" | "confirm" | "rename"): void {
   associateActions.replaceChildren();
   if (mode === "save") {
-    associateActions.append(actionButton("Save name", "primary", () => {
-      void commitAssociate(false, false);
-    }));
     return;
   }
   if (mode === "confirm") {
@@ -446,7 +556,9 @@ function renderAssociateActions(mode: "save" | "confirm" | "rename"): void {
 async function openEod(): Promise<void> {
   panel.classList.add("is-eod");
   panel.classList.remove("is-settings", "is-history", "is-success", "is-closing");
-  panelTitle.textContent = "EOD summary";
+  panelTitle.textContent = "Summary";
+  setHeaderMode("eod");
+  revealView("eod");
   eodStatus.textContent = "";
   try {
     const draft = await invoke<{
@@ -484,6 +596,8 @@ async function openHistory(): Promise<void> {
   panel.classList.add("is-history");
   panel.classList.remove("is-settings", "is-eod", "is-success", "is-closing");
   panelTitle.textContent = "History";
+  setHeaderMode("history");
+  revealView("history");
   editingId = "";
   confirmingDeleteId = "";
   historyErrors.clear();
@@ -506,68 +620,119 @@ async function loadHistory(): Promise<void> {
 }
 
 function paintHistory(): void {
+  const day = historyDays.find((item) => item.work_date === historyDate) ?? historyDays[0];
+  historyDate = day?.work_date ?? "";
   history.replaceChildren();
-  const generate = actionButton("Generate EOD Summary", "primary", () => {
-    void openEod();
-  });
-  history.append(generate);
+  history.append(historyBar(day));
   if (historyNote) {
     const note = document.createElement("p");
     note.className = "error";
     note.textContent = historyNote;
     history.append(note);
   }
-  if (historyDays.length === 0 && !historyNote) {
+  if (banner && (banner.tone === "warn" || banner.tone === "error" || banner.tone === "block")) {
+    history.append(bannerElement(banner.tone, banner.title, banner.body));
+  }
+  const list = document.createElement("div");
+  list.className = "history-list";
+  if (!day || day.entries.length === 0) {
     const empty = document.createElement("p");
     empty.className = "muted";
-    empty.textContent = "No entries yet.";
-    history.append(empty);
-    return;
-  }
-  for (const day of historyDays) {
-    const section = document.createElement("section");
-    section.className = "day";
-    const heading = document.createElement("h2");
-    heading.textContent = `${day.work_date} · ${formatMinutes(day.total_minutes)} of 9h`;
-    section.append(heading);
-    for (const entry of day.entries) {
-      section.append(historyCard(entry));
+    empty.textContent = historyNote ? "" : "No entries yet.";
+    if (!historyNote) {
+      list.append(empty);
     }
-    history.append(section);
+  } else {
+    for (const entry of day.entries) {
+      list.append(historyCard(entry));
+    }
   }
+  history.append(list);
+}
+
+function historyBar(day: HistoryDay | undefined): HTMLElement {
+  const bar = document.createElement("div");
+  bar.className = "history-bar";
+  const dateLabel = document.createElement("label");
+  dateLabel.className = "history-date";
+  dateLabel.append(miniIcon(CALENDAR_ICON));
+  const select = document.createElement("select");
+  select.setAttribute("aria-label", "History day");
+  if (historyDays.length === 0) {
+    const option = document.createElement("option");
+    option.textContent = "No days yet";
+    select.append(option);
+    select.disabled = true;
+  } else {
+    for (const item of historyDays) {
+      const option = document.createElement("option");
+      option.value = item.work_date;
+      option.textContent = formatWorkDate(item.work_date);
+      option.selected = item.work_date === historyDate;
+      select.append(option);
+    }
+  }
+  select.addEventListener("change", () => {
+    historyDate = select.value;
+    editingId = "";
+    confirmingDeleteId = "";
+    paintHistory();
+    scheduleFit();
+  });
+  dateLabel.append(select);
+  const split = document.createElement("span");
+  split.className = "history-split";
+  split.setAttribute("aria-hidden", "true");
+  const total = document.createElement("p");
+  total.className = "history-total";
+  total.append(miniIcon(CLOCK_ICON), document.createTextNode(`${formatMinutes(day?.total_minutes ?? 0)} logged`));
+  bar.append(dateLabel, split, total);
+  return bar;
 }
 
 function historyCard(entry: HistoryEntry): HTMLElement {
   const card = document.createElement("article");
-  card.className = "card";
+  card.className = "history-card";
   if (editingId === entry.entry_id) {
+    card.classList.add("is-editing");
     card.append(historyEditor(entry));
     return card;
   }
-  const subject = document.createElement("strong");
+  const top = document.createElement("div");
+  top.className = "history-top";
+  const subject = document.createElement("h3");
   subject.textContent = entry.subject_line;
-  const status = document.createElement("span");
-  status.className = `pill ${entry.pending_delete && entry.sync_status !== "needs_review" ? "queued" : entry.sync_status}`;
-  status.textContent = entry.pending_delete
-    ? entry.sync_status === "needs_review"
-      ? "Needs review"
-      : "Deleting"
-    : statusLabel(entry.sync_status);
-  const line = document.createElement("p");
-  line.textContent = `${entry.platform} · ${entry.task_type} · ${formatMinutes(entry.minutes)}`;
-  card.append(subject, status, line);
-  if (entry.notes) {
-    const notes = document.createElement("p");
-    notes.textContent = entry.notes;
-    card.append(notes);
+  subject.title = entry.subject_line;
+  top.append(subject, statusPill(entry));
+  const meta = document.createElement("div");
+  meta.className = "history-meta";
+  meta.append(
+    metaItem(platformIcon(entry.platform), entry.platform),
+    metaSplit(),
+    metaItem(miniIcon(TAG_ICON), entry.task_type),
+    metaSplit(),
+    metaItem(miniIcon(CLOCK_ICON), formatMinutes(entry.minutes)),
+  );
+  const notes = document.createElement("div");
+  notes.className = "history-notes";
+  const copy = document.createElement("p");
+  const noteText = entry.notes.trim();
+  copy.className = noteText ? "history-note" : "history-note is-empty";
+  if (noteText) {
+    copy.title = noteText;
   }
-  const row = document.createElement("div");
-  row.className = "row-actions";
+  const noteCopy = document.createElement("span");
+  noteCopy.className = "history-note-text";
+  noteCopy.textContent = noteText || "No notes added";
+  copy.append(miniIcon(NOTE_ICON), noteCopy);
+  const actions = document.createElement("div");
+  actions.className = "history-actions";
   if (confirmingDeleteId === entry.entry_id) {
-    const question = document.createElement("p");
+    const question = document.createElement("span");
+    question.className = "history-confirm";
     question.textContent = "Delete this entry?";
-    card.append(question);
-    row.append(
+    actions.append(
+      question,
       actionButton("Delete", "primary", () => {
         void confirmDelete(entry.entry_id);
       }),
@@ -576,31 +741,106 @@ function historyCard(entry: HistoryEntry): HTMLElement {
         paintHistory();
       }),
     );
-  } else {
-    if (!entry.pending_delete) {
-      row.append(
-        actionButton("Edit", "secondary", () => {
-          editingId = entry.entry_id;
-          confirmingDeleteId = "";
-          historyErrors.clear();
-          paintHistory();
-        }),
-        actionButton("Delete", "secondary", () => {
-          confirmingDeleteId = entry.entry_id;
-          paintHistory();
-        }),
-      );
-    }
-    if (entry.sync_status === "needs_review") {
-      row.append(
-        actionButton("Retry", "secondary", () => {
-          void retryHistoryEntry(entry.entry_id);
-        }),
-      );
-    }
+  } else if (!entry.pending_delete) {
+    actions.append(
+      iconAction("Edit", PENCIL_ICON, "edit", () => {
+        editingId = entry.entry_id;
+        confirmingDeleteId = "";
+        historyErrors.clear();
+        paintHistory();
+      }),
+      iconAction("Delete", TRASH_ICON, "delete", () => {
+        confirmingDeleteId = entry.entry_id;
+        paintHistory();
+      }),
+    );
   }
-  card.append(row);
+  notes.append(copy, actions);
+  card.append(top, meta, notes);
   return card;
+}
+
+function statusPill(entry: HistoryEntry): HTMLElement {
+  const wrap = document.createElement("div");
+  wrap.className = "history-status";
+  const failed = entry.sync_status === "needs_review";
+  const synced = entry.sync_status === "synced" && !entry.pending_delete;
+  const pill = document.createElement("span");
+  pill.className = failed ? "status-pill failed" : synced ? "status-pill synced" : "status-pill pending";
+  pill.append(miniIcon(failed ? ALERT_ICON : synced ? CHECK_ICON : DOT_ICON));
+  pill.append(document.createTextNode(failed ? "Failed" : synced ? "Synced" : "Pending"));
+  wrap.append(pill);
+  if (failed) {
+    wrap.append(
+      actionButton("Retry", "secondary", () => {
+        void retryHistoryEntry(entry.entry_id);
+      }),
+    );
+  }
+  return wrap;
+}
+
+function metaItem(icon: SVGSVGElement, text: string): HTMLElement {
+  const item = document.createElement("span");
+  item.className = "history-meta-item";
+  item.append(icon, document.createTextNode(text));
+  return item;
+}
+
+function metaSplit(): HTMLElement {
+  const split = document.createElement("span");
+  split.className = "history-dot";
+  split.setAttribute("aria-hidden", "true");
+  return split;
+}
+
+function iconAction(label: string, path: string, tone: "edit" | "delete", onClick: () => void): HTMLButtonElement {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = tone === "delete" ? "history-icon danger" : "history-icon";
+  button.setAttribute("aria-label", label);
+  button.title = label;
+  button.append(miniIcon(path));
+  button.addEventListener("click", onClick);
+  return button;
+}
+
+function platformIcon(platform: string): SVGSVGElement {
+  const name = platform.trim().toLowerCase();
+  if (name === "facebook") {
+    const icon = miniIcon(FACEBOOK_ICON);
+    icon.classList.add("brand-facebook");
+    return icon;
+  }
+  if (name === "youtube") {
+    return miniIcon(PLAY_ICON);
+  }
+  if (name === "website") {
+    return miniIcon(GLOBE_ICON);
+  }
+  if (name === "excel" || name === "spreadsheet") {
+    return miniIcon(GRID_ICON);
+  }
+  return miniIcon(LAYERS_ICON);
+}
+
+const CALENDAR_ICON = '<rect x="2.2" y="3.2" width="11.6" height="10.4" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M2.2 6.4h11.6M5 2v2.4M11 2v2.4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>';
+const CLOCK_ICON = '<circle cx="8" cy="8" r="5.2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 5.1V8l2 1.3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>';
+const TAG_ICON = '<path d="M2.4 8.1 7.8 2.7h5.1v5.1L7.5 13.2 2.4 8.1z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><circle cx="10.3" cy="5.5" r="0.8" fill="currentColor"/>';
+const NOTE_ICON = '<path d="M4 2.4h5.2L12.6 5.8V13.2a.8.8 0 0 1-.8.8H4.8a.8.8 0 0 1-.8-.8V3.2a.8.8 0 0 1 .8-.8H4z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M9 2.6V6h3.3M5.4 8.2h5.2M5.4 10.6h3.4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>';
+const PENCIL_ICON = '<path d="M9.2 3.1 12.6 6.5 6.2 12.9 2.6 13.2 2.9 9.6 9.2 3.1z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M8.2 4.1 11.6 7.5" fill="none" stroke="currentColor" stroke-width="1.4"/>';
+const TRASH_ICON = '<path d="M3.4 4.6h9.2M6.2 4.6V3.2h3.6v1.4M4.6 4.6l.5 8.2h5.8l.5-8.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>';
+const CHECK_ICON = '<circle cx="8" cy="8" r="5.2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5.4 8.1 7.1 9.8 10.7 6.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>';
+const DOT_ICON = '<circle cx="8" cy="8" r="2.2" fill="currentColor"/>';
+const ALERT_ICON = '<circle cx="8" cy="8" r="5.2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 5.1v3.4M8 10.8h.01" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>';
+const LAYERS_ICON = '<path d="M8 2.3 13.2 5 8 7.7 2.8 5 8 2.3zM3.1 7.1 8 9.6l4.9-2.5M3.1 9.6 8 12.1l4.9-2.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/>';
+const FACEBOOK_ICON = '<path d="M9.2 13.6V8.8h1.6l.2-1.7H9.2V6c0-.5.1-.8.8-.8h1V3.6c-.3 0-1-.1-1.7-.1-1.5 0-2.5.9-2.5 2.5v1.1H5.2v1.7h1.6v4.8h2.4z" fill="currentColor"/>';
+const PLAY_ICON = '<circle cx="8" cy="8" r="5.2" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M7 5.8v4.4l3.6-2.2L7 5.8z" fill="currentColor"/>';
+const GLOBE_ICON = '<circle cx="8" cy="8" r="5.2" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M3 8h10M8 2.9c1.4 1.5 2.1 3.2 2.1 5.1S9.4 11.6 8 13.1C6.6 11.6 5.9 9.9 5.9 8S6.6 4.4 8 2.9z" fill="none" stroke="currentColor" stroke-width="1.2"/>';
+const GRID_ICON = '<rect x="3" y="3" width="10" height="10" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M3 6.5h10M3 9.5h10M6.5 3v10M9.5 3v10" fill="none" stroke="currentColor" stroke-width="1.1"/>';
+
+function miniIcon(body: string): SVGSVGElement {
+  return svg(body);
 }
 
 function historyEditor(entry: HistoryEntry): HTMLElement {
@@ -826,7 +1066,9 @@ async function commitAssociate(confirmUnlisted: boolean, updateExisting: boolean
   associateMessage.textContent = result.message;
 }
 
-async function saveConnection(): Promise<void> {
+async function saveSettings(): Promise<void> {
+  settingsStatus.hidden = true;
+  settingsStatus.textContent = "";
   try {
     await invoke("save_connection", {
       email: accountEmail.value,
@@ -835,13 +1077,62 @@ async function saveConnection(): Promise<void> {
     if (accountKey.value.trim().length > 0) {
       await invoke("store_key", { keyJson: accountKey.value });
       accountKey.value = "";
+      keyField.hidden = true;
     }
-    await refreshSession();
-    keyStatus.textContent = session?.key_saved ? "Key saved in the Keychain." : "No key saved yet.";
-    shareNote.textContent = session?.share_instructions ?? "";
   } catch (error) {
-    keyStatus.textContent = errorText(error);
+    settingsStatus.className = "error";
+    settingsStatus.hidden = false;
+    settingsStatus.textContent = errorText(error);
+    return;
   }
+  await refreshSession();
+  paintKeyStatus();
+  shareNote.textContent = session?.share_instructions ?? "";
+  await commitAssociate(false, false);
+  if (!associateMessage.hidden && associateMessage.className === "error") {
+    settingsStatus.className = "ok";
+    settingsStatus.hidden = false;
+    settingsStatus.textContent = "Connection saved. Confirm the associate name to finish.";
+    return;
+  }
+  settingsStatus.className = "ok";
+  settingsStatus.hidden = false;
+  settingsStatus.textContent = "Saved.";
+}
+
+function paintKeyStatus(): void {
+  const saved = session?.key_saved === true;
+  keyStatus.textContent = saved ? "Key saved" : "No key saved yet.";
+  replaceKey.hidden = !saved;
+  replaceKey.textContent = "Replace key";
+  if (!saved) {
+    keyField.hidden = false;
+  }
+}
+
+function selectTheme(choice: ThemeChoice): void {
+  document.querySelectorAll<HTMLInputElement>('input[name="theme"]').forEach((input) => {
+    input.checked = input.value === choice;
+  });
+}
+
+function setHeaderMode(mode: "entry" | "history" | "settings" | "eod"): void {
+  summaryButton.setAttribute("aria-pressed", mode === "eod" ? "true" : "false");
+  historyButton.setAttribute("aria-pressed", mode === "history" ? "true" : "false");
+  settingsButton.setAttribute("aria-pressed", mode === "settings" ? "true" : "false");
+}
+
+function revealView(next: "entry" | "history" | "settings" | "eod"): void {
+  if (currentView === next) {
+    return;
+  }
+  currentView = next;
+  if (reduceMotion) {
+    return;
+  }
+  panel.classList.remove("is-entering");
+  void panel.offsetWidth;
+  panel.classList.add("is-entering");
 }
 
 async function refreshSession(): Promise<void> {
@@ -1255,6 +1546,8 @@ function growNotes(input: HTMLTextAreaElement): void {
 }
 
 let fitToken = 0;
+let sizeToken = 0;
+let pendingHeight = 0;
 
 function scheduleFit(): void {
   const token = ++fitToken;
@@ -1265,29 +1558,65 @@ function scheduleFit(): void {
   });
 }
 
+function finishWindowSize(): void {
+  sizeToken += 1;
+  if (pendingHeight > 0) {
+    void getCurrentWindow().setSize(new LogicalSize(560, pendingHeight));
+  }
+}
+
 async function fitWindow(): Promise<void> {
+  const token = fitToken;
   try {
     const win = getCurrentWindow();
     const monitor = await currentMonitor();
+    if (token !== fitToken) {
+      return;
+    }
     const scale = monitor?.scaleFactor || 1;
     const screenHeight = monitor ? monitor.size.height / scale : 900;
     const maxInner = Math.max(360, Math.floor(screenHeight * 0.8));
-    const tall =
-      panel.classList.contains("is-settings") ||
-      panel.classList.contains("is-history") ||
-      panel.classList.contains("is-eod");
-    if (tall) {
-      await win.setSize(new LogicalSize(560, Math.min(720, maxInner)));
-      return;
-    }
     panel.classList.add("is-measuring");
     const natural = panel.offsetHeight;
-    const height = Math.min(Math.max(natural + 24, 360), maxInner);
-    await win.setSize(new LogicalSize(560, height));
     panel.classList.remove("is-measuring");
+    const height = Math.min(Math.max(natural, 360), maxInner);
+    const physical = await win.innerSize();
+    if (token !== fitToken) {
+      return;
+    }
+    const current = physical.height / scale;
+    pendingHeight = height;
+    animateWindowHeight(current, height);
   } catch {
     panel.classList.remove("is-measuring");
   }
+}
+
+function animateWindowHeight(from: number, to: number): void {
+  const target = Math.round(to);
+  const startHeight = Math.round(from);
+  const win = getCurrentWindow();
+  if (reduceMotion || Math.abs(target - startHeight) < 2) {
+    sizeToken += 1;
+    void win.setSize(new LogicalSize(560, target));
+    return;
+  }
+  const token = ++sizeToken;
+  const started = performance.now();
+  const duration = 200;
+  const step = (now: number) => {
+    if (token !== sizeToken) {
+      return;
+    }
+    const progress = Math.min(1, (now - started) / duration);
+    const eased = 1 - (1 - progress) ** 3;
+    const height = Math.round(startHeight + (target - startHeight) * eased);
+    void win.setSize(new LogicalSize(560, height));
+    if (progress < 1) {
+      window.requestAnimationFrame(step);
+    }
+  };
+  window.requestAnimationFrame(step);
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
