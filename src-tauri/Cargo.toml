@@ -22,5 +22,6 @@ serde_json = "1"
 tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
 tauri-plugin-clipboard-manager = "2"
 tauri-plugin-global-shortcut = "2"
+tauri-plugin-window-state = "2"
 tracker-core = { path = "../crates/tracker-core" }
 zeroize = "1"

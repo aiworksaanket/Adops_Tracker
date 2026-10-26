@@ -1,5 +1,6 @@
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
+use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tracker_core::{
     find_associate_tab, format_sheet_date, match_dropdown_option, month_abbrev, previous_month,
@@ -188,6 +189,7 @@ pub fn save_tasks(
 
 #[tauri::command]
 pub fn hide_panel(app: tauri::AppHandle) {
+    let _ = app.save_window_state(StateFlags::POSITION);
     if let Some(window) = app.get_webview_window("panel") {
         let _ = window.hide();
     }

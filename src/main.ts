@@ -1,5 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { currentMonitor, getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
+import appIconUrl from "../src-tauri/icons/32x32.png";
 import "./styles.css";
 
 interface LogEntry {
@@ -98,6 +100,7 @@ if (!root) {
 
 let session: Session | null = null;
 let drafts: Draft[] = [blankDraft()];
+let pendingFocus: number | null = null;
 let errors: FieldError[] = [];
 let banner: { tone: "warn" | "block" | "error" | "note"; title: string; body: string } | null = null;
 let saving = false;
@@ -111,18 +114,30 @@ const historyErrors = new Map<string, string>();
 
 root.innerHTML = `
   <section class="panel" id="panel">
-    <header>
-      <div>
-        <h1>Work log</h1>
-        <p class="date" id="work-date"></p>
+    <header data-tauri-drag-region="deep">
+      <div class="brand">
+        <img class="app-icon" src="${appIconUrl}" alt="" width="28" height="28" />
+        <h1 id="panel-title">Work Log</h1>
       </div>
-      <button class="icon-button" id="close" type="button" aria-label="Close">×</button>
+      <div class="date-pill" id="work-date" data-tauri-drag-region="false" aria-label="Work day">
+        <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><rect x="2.25" y="3.25" width="11.5" height="10.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M2.25 6.5h11.5M5 2v2.5M11 2v2.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+        <span id="work-date-label"></span>
+        <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </div>
+      <div class="window-buttons">
+        <button class="icon-button" id="minimize" type="button" aria-label="Minimize" data-tauri-drag-region="false">
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3.5 8h9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+        </button>
+        <button class="icon-button" id="close" type="button" aria-label="Close" data-tauri-drag-region="false">
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+        </button>
+      </div>
     </header>
     <div class="summary" id="summary"></div>
     <div class="notice" id="notice"></div>
     <div class="today" id="today"></div>
     <div class="tasks" id="tasks"></div>
-    <div class="success" id="success">Saved</div>
+    <div class="success" id="success" aria-live="polite">Saved</div>
     <div class="actions" id="actions"></div>
       <section class="settings" id="settings">
       <p id="setup-note" hidden></p>
@@ -164,7 +179,9 @@ root.innerHTML = `
 `;
 
 const panel = required<HTMLElement>("#panel");
+const panelTitle = required<HTMLElement>("#panel-title");
 const workDate = required<HTMLElement>("#work-date");
+const workDateLabel = required<HTMLElement>("#work-date-label");
 const summary = required<HTMLElement>("#summary");
 const today = required<HTMLElement>("#today");
 const associateName = required<HTMLInputElement>("#associate-name");
@@ -186,6 +203,9 @@ const eodStatus = required<HTMLElement>("#eod-status");
 const tasks = required<HTMLElement>("#tasks");
 const actions = required<HTMLElement>("#actions");
 
+required<HTMLButtonElement>("#minimize").addEventListener("click", () => {
+  void closePanel();
+});
 required<HTMLButtonElement>("#close").addEventListener("click", () => {
   void closePanel();
 });
@@ -232,6 +252,11 @@ async function boot(): Promise<void> {
     showEntry();
     paint();
   });
+  await listen("focus-minutes", () => {
+    showEntry();
+    paint();
+    focusMinutes();
+  });
   await listen("sync-updated", () => {
     void refreshSession();
     if (panel.classList.contains("is-history")) {
@@ -274,20 +299,20 @@ function applySubjects(subjects: string[]): void {
   banner = null;
   drafts = subjects.length === 0 ? [blankDraft()] : subjects.map((subject) => ({ ...blankDraft(), subject }));
   paint();
-  const first = tasks.querySelector("input");
-  if (first instanceof HTMLInputElement) {
-    first.focus();
-  }
+  focusMinutes();
 }
 
 function paint(): void {
   paintChrome();
   paintTasks();
   paintActions();
+  scheduleFit();
 }
 
 function paintChrome(): void {
-  workDate.textContent = session ? `Work day ${session.work_date}` : "";
+  const label = session ? formatWorkDate(session.work_date) : "";
+  workDateLabel.textContent = label;
+  workDate.setAttribute("aria-label", label ? `Work day ${label}` : "Work day");
   const pending = pendingMinutes();
   const total = session?.total_minutes ?? 0;
   const projected = total + pending;
@@ -360,19 +385,13 @@ function setupIncomplete(current: Session | null): boolean {
 
 function showEntry(): void {
   panel.classList.remove("is-settings", "is-history", "is-eod");
-  const title = document.querySelector("h1");
-  if (title) {
-    title.textContent = "Work log";
-  }
+  panelTitle.textContent = "Work Log";
 }
 
 async function openSettings(): Promise<void> {
   panel.classList.add("is-settings");
   panel.classList.remove("is-history", "is-eod", "is-success", "is-closing");
-  const title = document.querySelector("h1");
-  if (title) {
-    title.textContent = "Settings";
-  }
+  panelTitle.textContent = "Settings";
   await refreshSession();
   associateName.value = session?.associate ?? "";
   accountEmail.value = session?.email ?? "";
@@ -388,6 +407,7 @@ async function openSettings(): Promise<void> {
   associateMessage.hidden = true;
   associateMessage.textContent = "";
   renderAssociateActions("save");
+  scheduleFit();
 }
 
 function renderAssociateActions(mode: "save" | "confirm" | "rename"): void {
@@ -426,10 +446,7 @@ function renderAssociateActions(mode: "save" | "confirm" | "rename"): void {
 async function openEod(): Promise<void> {
   panel.classList.add("is-eod");
   panel.classList.remove("is-settings", "is-history", "is-success", "is-closing");
-  const title = document.querySelector("h1");
-  if (title) {
-    title.textContent = "EOD summary";
-  }
+  panelTitle.textContent = "EOD summary";
   eodStatus.textContent = "";
   try {
     const draft = await invoke<{
@@ -450,6 +467,7 @@ async function openEod(): Promise<void> {
     eodNotice.hidden = false;
     eodNotice.textContent = errorText(error);
   }
+  scheduleFit();
 }
 
 async function copyEod(part: "subject" | "body"): Promise<void> {
@@ -465,16 +483,14 @@ async function copyEod(part: "subject" | "body"): Promise<void> {
 async function openHistory(): Promise<void> {
   panel.classList.add("is-history");
   panel.classList.remove("is-settings", "is-eod", "is-success", "is-closing");
-  const title = document.querySelector("h1");
-  if (title) {
-    title.textContent = "History";
-  }
+  panelTitle.textContent = "History";
   editingId = "";
   confirmingDeleteId = "";
   historyErrors.clear();
   historyNote = "";
   await refreshSession();
   await loadHistory();
+  scheduleFit();
 }
 
 async function loadHistory(): Promise<void> {
@@ -898,45 +914,61 @@ function paintTasks(): void {
       field("Subject line", "text", draft.subject, "subject_line", index, (value) => {
         draft.subject = value;
       }),
-      minutesAndPlatform(draft, index),
-      selectField("Task type", draft.taskType, session?.task_types ?? [], "task_type", index, (value) => {
-        draft.taskType = value;
-      }),
+      entryFields(draft, index),
       notesField(draft),
     );
     tasks.append(card);
   });
+  if (pendingFocus !== null) {
+    const card = tasks.querySelectorAll(".card")[pendingFocus];
+    pendingFocus = null;
+    if (card instanceof HTMLElement) {
+      card.classList.add("is-new");
+      const input = card.querySelector('input[data-field="minutes"]');
+      if (input instanceof HTMLInputElement) {
+        input.focus();
+      }
+    }
+  }
 }
 
 function paintActions(): void {
   actions.replaceChildren();
-  const links = document.createElement("div");
-  links.className = "links";
+  if (shortcutNote) {
+    actions.append(bannerElement("note", "Shortcut", shortcutNote));
+  }
+  if (session?.notice) {
+    actions.append(bannerElement("note", "Sheet sync", session.notice));
+  }
+  if (banner && (banner.tone === "warn" || banner.tone === "block" || banner.tone === "error")) {
+    actions.append(bannerElement(banner.tone, banner.title, banner.body));
+  }
+
+  const row = document.createElement("div");
+  row.className = "action-row";
   const add = document.createElement("button");
   add.type = "button";
-  add.className = "text";
-  add.textContent = "Add another task";
+  add.className = "text add-task";
+  add.append(plusIcon(), document.createTextNode("Add another task"));
   add.addEventListener("click", () => {
     drafts.push(blankDraft());
+    pendingFocus = drafts.length - 1;
     banner = null;
     paint();
   });
-  links.append(add);
 
   const save = document.createElement("button");
   save.type = "button";
-  save.className = "primary";
+  save.className = success ? "primary is-saved" : "primary";
   const confirmingWarning = banner?.tone === "warn";
-  save.textContent = saving ? "Saving…" : drafts.length > 1 ? "Save all tasks" : "Save";
+  const label = saving ? "Saving…" : success ? "Saved" : drafts.length > 1 ? "Save all tasks" : "Save";
+  save.append(checkIcon(), document.createTextNode(label));
   save.disabled = saving || success || banner?.tone === "block";
   save.addEventListener("click", () => {
     void onSave(confirmingWarning);
   });
-  actions.append(links);
-  if (banner && (banner.tone === "warn" || banner.tone === "block" || banner.tone === "error")) {
-    actions.append(bannerElement(banner.tone, banner.title, banner.body));
-  }
-  actions.append(save);
+  const group = document.createElement("div");
+  group.className = "save-group";
   if (confirmingWarning) {
     const cancel = document.createElement("button");
     cancel.type = "button";
@@ -946,8 +978,11 @@ function paintActions(): void {
       banner = null;
       paint();
     });
-    actions.append(cancel);
+    group.append(cancel);
   }
+  group.append(save);
+  row.append(add, group);
+  actions.append(row);
 }
 
 async function onSave(acknowledge: boolean): Promise<void> {
@@ -1049,15 +1084,23 @@ function field(
 ): HTMLElement {
   const wrap = document.createElement("label");
   wrap.className = "field";
+  if (key === "subject_line") {
+    wrap.classList.add("subject-field");
+  }
   const caption = document.createElement("span");
   caption.textContent = label;
   const input = document.createElement("input");
   input.type = type;
   input.value = value;
+  input.dataset.field = key;
+  input.title = key === "subject_line" ? value : "";
   input.autocomplete = "off";
   input.spellcheck = false;
   input.addEventListener("input", () => {
     onInput(input.value);
+    if (key === "subject_line") {
+      input.title = input.value;
+    }
     dismissFieldError(wrap, index, key);
     paintChrome();
     if (key === "minutes") {
@@ -1071,15 +1114,18 @@ function field(
   return wrap;
 }
 
-function minutesAndPlatform(draft: Draft, index: number): HTMLElement {
+function entryFields(draft: Draft, index: number): HTMLElement {
   const row = document.createElement("div");
-  row.className = "row";
+  row.className = "entry-row";
   row.append(
     selectField("Platform", draft.platform, session?.platforms ?? [], "platform", index, (value) => {
       draft.platform = value;
     }),
     field("Minutes", "text", draft.minutes, "minutes", index, (value) => {
       draft.minutes = value;
+    }),
+    selectField("Task type", draft.taskType, session?.task_types ?? [], "task_type", index, (value) => {
+      draft.taskType = value;
     }),
   );
   return row;
@@ -1098,6 +1144,7 @@ function selectField(
   const caption = document.createElement("span");
   caption.textContent = label;
   const select = document.createElement("select");
+  select.dataset.field = key;
   const placeholder = document.createElement("option");
   placeholder.value = "";
   placeholder.textContent = "Choose";
@@ -1129,8 +1176,11 @@ function notesField(draft: Draft): HTMLElement {
   input.value = draft.notes;
   input.addEventListener("input", () => {
     draft.notes = input.value;
+    growNotes(input);
+    scheduleFit();
   });
   wrap.append(caption, input);
+  growNotes(input);
   return wrap;
 }
 
@@ -1179,12 +1229,99 @@ function focusFirstInvalid(): void {
 function bannerElement(tone: string, title: string, body: string): HTMLElement {
   const box = document.createElement("div");
   box.className = `banner ${tone}`;
+  box.setAttribute("role", tone === "note" ? "status" : "alert");
   const heading = document.createElement("h2");
   heading.textContent = title;
   const copy = document.createElement("p");
   copy.textContent = body;
   box.append(heading, copy);
   return box;
+}
+
+function focusMinutes(): void {
+  const input = tasks.querySelector('input[data-field="minutes"]');
+  if (input instanceof HTMLInputElement) {
+    input.focus();
+    input.select();
+  }
+}
+
+function growNotes(input: HTMLTextAreaElement): void {
+  input.style.height = "64px";
+  const extra = input.scrollHeight - input.clientHeight;
+  if (extra > 2) {
+    input.style.height = `${Math.min(64 + extra, 140)}px`;
+  }
+}
+
+let fitToken = 0;
+
+function scheduleFit(): void {
+  const token = ++fitToken;
+  window.requestAnimationFrame(() => {
+    if (token === fitToken) {
+      void fitWindow();
+    }
+  });
+}
+
+async function fitWindow(): Promise<void> {
+  try {
+    const win = getCurrentWindow();
+    const monitor = await currentMonitor();
+    const scale = monitor?.scaleFactor || 1;
+    const screenHeight = monitor ? monitor.size.height / scale : 900;
+    const maxInner = Math.max(360, Math.floor(screenHeight * 0.8));
+    const tall =
+      panel.classList.contains("is-settings") ||
+      panel.classList.contains("is-history") ||
+      panel.classList.contains("is-eod");
+    if (tall) {
+      await win.setSize(new LogicalSize(560, Math.min(720, maxInner)));
+      return;
+    }
+    panel.classList.add("is-measuring");
+    const natural = panel.offsetHeight;
+    const height = Math.min(Math.max(natural + 24, 360), maxInner);
+    await win.setSize(new LogicalSize(560, height));
+    panel.classList.remove("is-measuring");
+  } catch {
+    panel.classList.remove("is-measuring");
+  }
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+function formatWorkDate(value: string): string {
+  const [month, day, year] = value.split("-");
+  const monthIndex = Number(month) - 1;
+  const dayNumber = Number(day);
+  if (!year || monthIndex < 0 || monthIndex > 11 || !dayNumber) {
+    return value;
+  }
+  return `${MONTHS[monthIndex]} ${dayNumber}, ${year}`;
+}
+
+function plusIcon(): HTMLElement {
+  const circle = document.createElement("span");
+  circle.className = "plus";
+  circle.setAttribute("aria-hidden", "true");
+  circle.append(svg('<path d="M8 4v8M4 8h8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>'));
+  return circle;
+}
+
+function checkIcon(): SVGSVGElement {
+  return svg('<path d="M3.5 8.2l3 3 6-6.4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>');
+}
+
+function svg(body: string): SVGSVGElement {
+  const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  icon.setAttribute("viewBox", "0 0 16 16");
+  icon.setAttribute("width", "16");
+  icon.setAttribute("height", "16");
+  icon.setAttribute("aria-hidden", "true");
+  icon.innerHTML = body;
+  return icon;
 }
 
 function pendingMinutes(): number {

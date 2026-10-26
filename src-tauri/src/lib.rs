@@ -4,6 +4,8 @@ mod dev_config;
 mod state;
 mod sync_worker;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
@@ -24,6 +26,11 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(
+            tauri_plugin_window_state::Builder::new()
+                .with_state_flags(tauri_plugin_window_state::StateFlags::POSITION)
+                .build(),
+        )
         .setup(|app| {
             let opened = AppState::open()?;
             {
@@ -39,11 +46,21 @@ pub fn run() {
 
             if let Some(window) = app.get_webview_window("panel") {
                 let hidden = window.clone();
-                window.on_window_event(move |event| {
-                    if let WindowEvent::CloseRequested { api, .. } = event {
+                window.on_window_event(move |event| match event {
+                    WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
+                        remember_position(hidden.app_handle());
                         let _ = hidden.hide();
                     }
+                    WindowEvent::Resized(size) => {
+                        if size.width > 80
+                            && size.height > 80
+                            && hidden.is_visible().unwrap_or(false)
+                        {
+                            let _ = ensure_on_screen(&hidden);
+                        }
+                    }
+                    _ => {}
                 });
             }
 
@@ -126,7 +143,9 @@ fn open_from_shortcut(app: &tauri::AppHandle) {
         return;
     };
     if window.is_visible().unwrap_or(false) {
+        let _ = ensure_on_screen(&window);
         let _ = window.set_focus();
+        let _ = app.emit_to("panel", "focus-minutes", ());
         return;
     }
     let text = app.clipboard().read_text().unwrap_or_default();
@@ -142,9 +161,7 @@ fn open_eod(app: &tauri::AppHandle) {
     let Some(window) = app.get_webview_window("panel") else {
         return;
     };
-    let _ = place_on_right(&window);
-    let _ = window.show();
-    let _ = window.set_focus();
+    show_panel(&window);
     let _ = app.emit_to("panel", "show-eod", ());
 }
 
@@ -152,9 +169,7 @@ fn open_history(app: &tauri::AppHandle) {
     let Some(window) = app.get_webview_window("panel") else {
         return;
     };
-    let _ = place_on_right(&window);
-    let _ = window.show();
-    let _ = window.set_focus();
+    show_panel(&window);
     let _ = app.emit_to("panel", "show-history", ());
 }
 
@@ -162,9 +177,7 @@ fn open_settings(app: &tauri::AppHandle) {
     let Some(window) = app.get_webview_window("panel") else {
         return;
     };
-    let _ = place_on_right(&window);
-    let _ = window.show();
-    let _ = window.set_focus();
+    show_panel(&window);
     let _ = app.emit_to("panel", "show-settings", ());
 }
 
@@ -181,10 +194,28 @@ fn open_blank(app: &tauri::AppHandle) {
 }
 
 fn reveal(app: &tauri::AppHandle, window: &tauri::WebviewWindow, subjects: Vec<String>) {
-    let _ = place_on_right(window);
+    show_panel(window);
+    let _ = app.emit_to("panel", "panel-open", PanelOpen { subjects });
+}
+
+static PLACED_DEFAULT: AtomicBool = AtomicBool::new(false);
+
+fn show_panel(window: &tauri::WebviewWindow) {
+    if !PLACED_DEFAULT.swap(true, Ordering::SeqCst) && !saved_state_exists(window) {
+        let _ = place_on_right(window);
+    }
+    let _ = ensure_on_screen(window);
     let _ = window.show();
     let _ = window.set_focus();
-    let _ = app.emit_to("panel", "panel-open", PanelOpen { subjects });
+}
+
+fn saved_state_exists(window: &tauri::WebviewWindow) -> bool {
+    window
+        .app_handle()
+        .path()
+        .app_config_dir()
+        .map(|dir| dir.join(tauri_plugin_window_state::DEFAULT_FILENAME).is_file())
+        .unwrap_or(false)
 }
 
 fn place_on_right(window: &tauri::WebviewWindow) -> tauri::Result<()> {
@@ -195,11 +226,94 @@ fn place_on_right(window: &tauri::WebviewWindow) -> tauri::Result<()> {
             None => return Ok(()),
         },
     };
+    let origin = monitor.position();
     let screen = monitor.size();
     let margin = (16.0 * monitor.scale_factor()).round() as i32;
     let win = window.outer_size()?;
-    let x = screen.width as i32 - win.width as i32 - margin;
-    let y = ((screen.height as i32 - win.height as i32) / 2).max(margin);
-    window.set_position(tauri::PhysicalPosition::new(x.max(0), y))?;
+    let x = origin.x + screen.width as i32 - win.width as i32 - margin;
+    let y = origin.y + ((screen.height as i32 - win.height as i32) / 2).max(margin);
+    window.set_position(tauri::PhysicalPosition::new(x.max(origin.x), y))?;
     Ok(())
+}
+
+fn remember_position(app: &tauri::AppHandle) {
+    let _ = tauri_plugin_window_state::AppHandleExt::save_window_state(
+        app,
+        tauri_plugin_window_state::StateFlags::POSITION,
+    );
+}
+
+fn ensure_on_screen(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let pos = window.outer_position()?;
+    let size = window.outer_size()?;
+    if size.width < 2 || size.height < 2 {
+        return Ok(());
+    }
+    let monitors = window.available_monitors()?;
+    if monitors.is_empty() {
+        return Ok(());
+    }
+
+    let mut best_index = 0usize;
+    let mut best_area = 0i64;
+    let mut best_span = (0i32, 0i32);
+    for (index, monitor) in monitors.iter().enumerate() {
+        let span = overlap_span(pos, size, monitor);
+        let area = span.0 as i64 * span.1 as i64;
+        if area > best_area {
+            best_area = area;
+            best_span = span;
+            best_index = index;
+        }
+    }
+
+    let need_w = (size.width as i32 / 2).clamp(80, 220);
+    let need_h = (size.height as i32 / 3).clamp(64, 180);
+    if best_span.0 >= need_w && best_span.1 >= need_h {
+        return Ok(());
+    }
+
+    let monitor = if best_area > 0 {
+        monitors.into_iter().nth(best_index)
+    } else {
+        window.primary_monitor()?
+    };
+    let Some(monitor) = monitor else {
+        return Ok(());
+    };
+    clamp_onto(window, &monitor)
+}
+
+fn clamp_onto(window: &tauri::WebviewWindow, monitor: &tauri::Monitor) -> tauri::Result<()> {
+    let origin = monitor.position();
+    let area = monitor.size();
+    let size = window.outer_size()?;
+    let margin = (16.0 * monitor.scale_factor()).round() as i32;
+    let min_x = origin.x + margin;
+    let min_y = origin.y + margin;
+    let max_x = (origin.x + area.width as i32 - size.width as i32 - margin).max(min_x);
+    let max_y = (origin.y + area.height as i32 - size.height as i32 - margin).max(min_y);
+    let pos = window.outer_position()?;
+    let x = pos.x.clamp(min_x, max_x);
+    let y = pos.y.clamp(min_y, max_y);
+    if x != pos.x || y != pos.y {
+        window.set_position(tauri::PhysicalPosition::new(x, y))?;
+    }
+    Ok(())
+}
+
+fn overlap_span(
+    pos: tauri::PhysicalPosition<i32>,
+    size: tauri::PhysicalSize<u32>,
+    monitor: &tauri::Monitor,
+) -> (i32, i32) {
+    let origin = monitor.position();
+    let area = monitor.size();
+    let right = pos.x.saturating_add(size.width as i32);
+    let bottom = pos.y.saturating_add(size.height as i32);
+    let monitor_right = origin.x.saturating_add(area.width as i32);
+    let monitor_bottom = origin.y.saturating_add(area.height as i32);
+    let width = right.min(monitor_right) - pos.x.max(origin.x);
+    let height = bottom.min(monitor_bottom) - pos.y.max(origin.y);
+    (width.max(0), height.max(0))
 }
