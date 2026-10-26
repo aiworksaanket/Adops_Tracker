@@ -922,11 +922,6 @@ function paintActions(): void {
     paint();
   });
   links.append(add);
-  if (drafts.length > 1) {
-    const combined = document.createElement("span");
-    combined.textContent = `Combined ${formatMinutes(pendingMinutes())}`;
-    links.append(combined);
-  }
 
   const save = document.createElement("button");
   save.type = "button";
@@ -937,7 +932,11 @@ function paintActions(): void {
   save.addEventListener("click", () => {
     void onSave(confirmingWarning);
   });
-  actions.append(links, save);
+  actions.append(links);
+  if (banner && (banner.tone === "warn" || banner.tone === "block" || banner.tone === "error")) {
+    actions.append(bannerElement(banner.tone, banner.title, banner.body));
+  }
+  actions.append(save);
   if (confirmingWarning) {
     const cancel = document.createElement("button");
     cancel.type = "button";

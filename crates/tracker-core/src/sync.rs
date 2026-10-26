@@ -33,6 +33,10 @@ pub trait SheetPort {
     /// Copy `source_title` to `new_title`, then clear the copied task rows.
     /// An existing tab is left as it is. This never deletes or renames a tab.
     fn duplicate_month_tab(&mut self, source_title: &str, new_title: &str) -> Result<(), Error>;
+    /// Point a broken Mins total at the rows above the footer. A healthy sum is left as it is.
+    fn repair_totals(&mut self, _title: &str, _written_row: i64) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,6 +183,7 @@ fn sync_entry(sheet: &mut impl SheetPort, entry: &Entry) -> Result<SyncOutcome, 
         if hit.title.trim() == destination.trim() {
             let grid = sheet.read_grid(&destination)?;
             if entry.pre_edit.is_none() {
+                sheet.repair_totals(&destination, hit.sheet_row)?;
                 return Ok(SyncOutcome::Synced {
                     entry_id: entry.entry_id.clone(),
                     sheet_row: hit.sheet_row,
@@ -291,6 +296,7 @@ fn insert_new(
         Err(outcome) => return Ok(outcome),
     };
     sheet.insert_row(title, index, cells)?;
+    sheet.repair_totals(title, sheet_row)?;
     sheet.ensure_entry_id_header(title)?;
     sheet.hide_entry_id_column(title)?;
     Ok(SyncOutcome::Synced {

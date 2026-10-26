@@ -335,18 +335,25 @@ pub fn find_footer_row(rows: &[Vec<String>]) -> Option<i64> {
 /// Where a new data row is inserted, as a 0-based index.
 ///
 /// With a footer, the row goes after the last non-empty row above that footer,
-/// so blank padding stays between the data and `Total Min =`. Without a
-/// footer, it goes after the last non-empty row.
+/// so blank padding stays between the data and `Total Min =`. Row 2 stays the
+/// pattern row: the first task on an empty tab is inserted at row 3, inside
+/// the Mins sum, instead of pushing that pattern down. Without a footer, the
+/// row goes after the last non-empty row.
 pub fn insert_index(rows: &[Vec<String>]) -> usize {
     if let Some(footer) = find_footer_row(rows) {
         let footer_index = usize::try_from(footer - 1).unwrap_or(0);
         let above = &rows[..footer_index.min(rows.len())];
-        return above
+        let after_last = above
             .iter()
             .rposition(|row| !row_is_blank(row))
             .map(|index| index + 1)
-            .unwrap_or(0)
-            .min(footer_index);
+            .unwrap_or(0);
+        let index = if footer_index > 2 {
+            after_last.max(2)
+        } else {
+            after_last
+        };
+        return index.min(footer_index);
     }
     rows.iter()
         .rposition(|row| !row_is_blank(row))
@@ -408,6 +415,19 @@ mod tests {
             footer,
         ];
         assert_eq!(find_footer_row(&rows), Some(5));
+        assert_eq!(insert_index(&rows), 2);
+    }
+
+    #[test]
+    fn an_empty_month_tab_keeps_row_2_and_inserts_the_first_task_at_row_3() {
+        let mut footer = vec![String::new(); 8];
+        footer[5] = "Total Min =".to_string();
+        let rows = vec![
+            vec!["Date".to_string(), "Subject Line".to_string()],
+            vec![String::new(); 8],
+            vec![String::new(); 8],
+            footer,
+        ];
         assert_eq!(insert_index(&rows), 2);
     }
 

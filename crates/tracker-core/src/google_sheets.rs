@@ -7,8 +7,8 @@ use zeroize::Zeroizing;
 use crate::auth::SHEET_SHARE_INSTRUCTIONS;
 use crate::error::Error;
 use crate::sheet::{
-    is_associate_month_tab, month_clear_plan, RowTemplate, SheetCell, ENTRY_ID_HEADER,
-    TEST_SPREADSHEET_ID,
+    find_footer_row, is_associate_month_tab, month_clear_plan, RowTemplate, SheetCell,
+    ENTRY_ID_HEADER, MINS_COLUMN_INDEX, TEST_SPREADSHEET_ID,
 };
 use crate::sync::SheetPort;
 
@@ -175,13 +175,25 @@ impl GoogleSheet {
     }
 
     fn values(&mut self, range: &str) -> Result<Vec<Vec<String>>, Error> {
+        self.rendered_values(range, "FORMATTED_VALUE")
+    }
+
+    fn formulas(&mut self, range: &str) -> Result<Vec<Vec<String>>, Error> {
+        self.rendered_values(range, "FORMULA")
+    }
+
+    fn rendered_values(
+        &mut self,
+        range: &str,
+        render: &str,
+    ) -> Result<Vec<Vec<String>>, Error> {
         #[derive(Deserialize)]
         struct ValueRange {
             #[serde(default)]
             values: Vec<Vec<String>>,
         }
         let url = format!(
-            "https://sheets.googleapis.com/v4/spreadsheets/{}/values/{}?valueRenderOption=FORMATTED_VALUE",
+            "https://sheets.googleapis.com/v4/spreadsheets/{}/values/{}?valueRenderOption={render}",
             self.spreadsheet_id,
             urlencoding::encode(&quoted(range))
         );
@@ -343,6 +355,86 @@ impl GoogleSheet {
         let body = response.text().unwrap_or_default();
         Err(safe_google_error(status, &body))
     }
+
+    fn read_row_template(&mut self, title: &str) -> Result<RowTemplate, Error> {
+        let raw_range = format!("'{title}'!A2:K2");
+        let range = urlencoding::encode(&raw_range);
+        let raw_fields = "sheets.data.rowData.values(dataValidation,userEnteredValue,userEnteredFormat,effectiveFormat.numberFormat)";
+        let fields = urlencoding::encode(raw_fields);
+        let url = format!(
+            "https://sheets.googleapis.com/v4/spreadsheets/{}?ranges={range}&includeGridData=true&fields={fields}",
+            self.spreadsheet_id
+        );
+        let payload: serde_json::Value = self.get_json(&url)?;
+        let cells = payload["sheets"][0]["data"][0]["rowData"][0]["values"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let cell = |index: usize| cells.get(index).cloned().unwrap_or(serde_json::Value::Null);
+        let date = cell(0);
+        let completed = cell(4);
+        Ok(RowTemplate {
+            dates_are_serials: is_date_cell(&date) && is_date_cell(&completed),
+            status_options: self.dropdown_options(&cell(2))?,
+            associate_options: self.dropdown_options(&cell(3))?,
+            platform_options: self.dropdown_options(&cell(6))?,
+            task_type_options: self.dropdown_options(&cell(8))?,
+        })
+    }
+
+    /// Row 2 is the pattern. An emptied tab borrows date format and dropdowns
+    /// from another associate tab that still has them, without copying that tab's values.
+    fn ensure_pattern(&mut self, title: &str) -> Result<(), Error> {
+        if template_ready(&self.read_row_template(title)?) {
+            return Ok(());
+        }
+        let Some(donor) = self.pattern_tab(title)? else {
+            return Ok(());
+        };
+        self.copy_pattern(&donor, title)
+    }
+
+    fn pattern_tab(&mut self, except: &str) -> Result<Option<String>, Error> {
+        let titles = self.tab_titles()?;
+        for title in titles {
+            if title == except || !is_associate_month_tab(&title) {
+                continue;
+            }
+            if template_ready(&self.read_row_template(&title)?) {
+                return Ok(Some(title));
+            }
+        }
+        Ok(None)
+    }
+
+    fn copy_pattern(&mut self, from: &str, to: &str) -> Result<(), Error> {
+        let source_id = self.sheet_id(from)?;
+        let destination_id = self.sheet_id(to)?;
+        let mut requests = Vec::new();
+        for paste_type in ["PASTE_FORMAT", "PASTE_DATA_VALIDATION"] {
+            requests.push(json!({
+                "copyPaste": {
+                    "source": {
+                        "sheetId": source_id,
+                        "startRowIndex": 1,
+                        "endRowIndex": 2,
+                        "startColumnIndex": 0,
+                        "endColumnIndex": 11
+                    },
+                    "destination": {
+                        "sheetId": destination_id,
+                        "startRowIndex": 1,
+                        "endRowIndex": 2,
+                        "startColumnIndex": 0,
+                        "endColumnIndex": 11
+                    },
+                    "pasteType": paste_type,
+                    "pasteOrientation": "NORMAL"
+                }
+            }));
+        }
+        self.batch(json!({ "requests": requests }))
+    }
 }
 
 impl SheetPort for GoogleSheet {
@@ -388,30 +480,43 @@ impl SheetPort for GoogleSheet {
     }
 
     fn row_template(&mut self, title: &str) -> Result<RowTemplate, Error> {
-        let raw_range = format!("'{title}'!A2:K2");
-        let range = urlencoding::encode(&raw_range);
-        let raw_fields =
-            "sheets.data.rowData.values(dataValidation,userEnteredValue,userEnteredFormat)";
-        let fields = urlencoding::encode(raw_fields);
-        let url = format!(
-            "https://sheets.googleapis.com/v4/spreadsheets/{}?ranges={range}&includeGridData=true&fields={fields}",
-            self.spreadsheet_id
-        );
-        let payload: serde_json::Value = self.get_json(&url)?;
-        let cells = payload["sheets"][0]["data"][0]["rowData"][0]["values"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let cell = |index: usize| cells.get(index).cloned().unwrap_or(serde_json::Value::Null);
-        let date = cell(0);
-        let completed = cell(4);
-        Ok(RowTemplate {
-            dates_are_serials: is_date_serial(&date) && is_date_serial(&completed),
-            status_options: self.dropdown_options(&cell(2))?,
-            associate_options: self.dropdown_options(&cell(3))?,
-            platform_options: self.dropdown_options(&cell(6))?,
-            task_type_options: self.dropdown_options(&cell(8))?,
-        })
+        self.ensure_pattern(title)?;
+        self.read_row_template(title)
+    }
+
+    fn repair_totals(&mut self, title: &str, written_row: i64) -> Result<(), Error> {
+        let grid = self.formulas(&format!("{title}!A:L"))?;
+        let Some(footer) = find_footer_row(&grid) else {
+            return Ok(());
+        };
+        let footer_index = usize::try_from(footer - 1).map_err(|_| Error::InvalidSheetRow)?;
+        let sum = grid
+            .get(footer_index)
+            .and_then(|row| row.get(MINS_COLUMN_INDEX))
+            .map(String::as_str)
+            .unwrap_or("");
+        if sum.contains("#REF!") || !sum_covers(sum, written_row) {
+            let end = footer - 1;
+            if end >= 2 {
+                self.write_formula(title, footer, &format!("=SUM(H2:H{end})"))?;
+            }
+        }
+        let hour_index = footer_index + 1;
+        let Some(hour_row) = grid.get(hour_index) else {
+            return Ok(());
+        };
+        if !hour_row.iter().any(|cell| cell.contains("Total Hr =")) {
+            return Ok(());
+        }
+        let hour = hour_row
+            .get(MINS_COLUMN_INDEX)
+            .map(String::as_str)
+            .unwrap_or("");
+        let expected = format!("=H{footer}/60");
+        if hour.contains("#REF!") || !hour.replace(' ', "").eq_ignore_ascii_case(&expected) {
+            self.write_formula(title, footer + 1, &expected)?;
+        }
+        Ok(())
     }
 
     fn delete_row(&mut self, title: &str, index: usize) -> Result<(), Error> {
@@ -571,9 +676,35 @@ fn insert_requests(sheet_id: i64, start: i64) -> Vec<serde_json::Value> {
     requests
 }
 
-fn is_date_serial(cell: &serde_json::Value) -> bool {
-    cell["userEnteredValue"]["numberValue"].is_number()
-        && cell["userEnteredFormat"]["numberFormat"]["type"].as_str() == Some("DATE")
+fn is_date_cell(cell: &serde_json::Value) -> bool {
+    cell["userEnteredFormat"]["numberFormat"]["type"].as_str() == Some("DATE")
+        || cell["effectiveFormat"]["numberFormat"]["type"].as_str() == Some("DATE")
+}
+
+fn template_ready(template: &RowTemplate) -> bool {
+    template.dates_are_serials
+        && !template.status_options.is_empty()
+        && !template.associate_options.is_empty()
+        && !template.platform_options.is_empty()
+        && !template.task_type_options.is_empty()
+}
+
+/// True when `=SUM(H2:H6)` already includes `row`. A `#REF!` sum does not.
+fn sum_covers(formula: &str, row: i64) -> bool {
+    let compact = formula.replace(' ', "").to_ascii_uppercase();
+    let Some(rest) = compact.strip_prefix("=SUM(H") else {
+        return false;
+    };
+    let Some((start, end)) = rest.split_once(":H") else {
+        return false;
+    };
+    let Ok(start) = start.parse::<i64>() else {
+        return false;
+    };
+    let Ok(end) = end.trim_end_matches(')').parse::<i64>() else {
+        return false;
+    };
+    start <= row && row <= end
 }
 
 fn user_entered_values(values: &[SheetCell; 12]) -> Vec<serde_json::Value> {
@@ -620,6 +751,31 @@ fn safe_google_error(status: u16, body: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_date_cell_still_counts_as_a_date_pattern() {
+        let filled = serde_json::json!({
+            "userEnteredValue": { "numberValue": 46296 },
+            "userEnteredFormat": { "numberFormat": { "type": "DATE" } }
+        });
+        let empty = serde_json::json!({
+            "userEnteredFormat": { "numberFormat": { "type": "DATE" } }
+        });
+        let text = serde_json::json!({
+            "userEnteredValue": { "stringValue": "10-26-2026" }
+        });
+        assert!(is_date_cell(&filled));
+        assert!(is_date_cell(&empty));
+        assert!(!is_date_cell(&text));
+    }
+
+    #[test]
+    fn a_ref_error_does_not_cover_the_new_row() {
+        assert!(sum_covers("=SUM(H2:H6)", 5));
+        assert!(sum_covers("=sum( H2 : H6 )", 2));
+        assert!(!sum_covers("=SUM(H3:H4)", 2));
+        assert!(!sum_covers("=SUM(#REF!)", 2));
+    }
 
     #[test]
     fn a_new_row_copies_row_2_and_writes_dates_and_mins_as_numbers() {

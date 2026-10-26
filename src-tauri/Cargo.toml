@@ -2,7 +2,7 @@
 
 [package]
 name = "adops-tracker"
-version = "0.1.0"
+version = "0.1.1"
 description = "AdOps Work Tracker"
 authors = ["AdOps"]
 edition = "2021"
