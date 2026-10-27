@@ -600,6 +600,7 @@ input[data-field="minutes"] {
 }
 
 .save-group {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: flex-end;
@@ -644,16 +645,61 @@ button.primary:disabled {
   color: var(--disabled-text);
 }
 
+button.primary.is-saving:disabled,
+button.primary.is-pending:disabled {
+  background: var(--save);
+  color: var(--on-save);
+  cursor: progress;
+}
+
+button.primary.is-pending:disabled {
+  cursor: default;
+}
+
 button.primary.is-saved,
-button.primary.is-saved:disabled {
-  background: var(--ok);
+button.primary.is-saved:disabled,
+:root[data-theme="dark"] button.primary.is-saved,
+:root[data-theme="dark"] button.primary.is-saved:disabled {
+  background: #0e700e;
   color: #ffffff;
   cursor: default;
 }
 
-:root[data-theme="dark"] button.primary.is-saved,
-:root[data-theme="dark"] button.primary.is-saved:disabled {
-  color: #06240e;
+.save-spinner {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, currentColor 35%, transparent);
+  border-top-color: currentColor;
+  animation: save-spin 700ms linear infinite;
+  flex: 0 0 auto;
+}
+
+.save-check {
+  flex: 0 0 auto;
+}
+
+.save-check-path {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+}
+
+.save-pending {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 4px);
+  margin: 0;
+  color: var(--pending);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+@keyframes save-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 button:focus-visible,
@@ -920,6 +966,7 @@ button.text.danger:hover {
 }
 
 .history-date {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -936,34 +983,29 @@ button.text.danger:hover {
   color: var(--muted);
 }
 
-.history-date select {
-  width: auto;
-  max-width: 168px;
-  min-height: 0;
-  height: 28px;
-  padding: 0 20px 0 0;
-  border: 0;
-  border-radius: 0;
-  background-color: transparent;
-  background-position: right 0 center;
-  box-shadow: none;
+.history-date-value {
   font-size: var(--type-body);
   font-weight: 600;
-  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
 }
 
-.history-date select:hover {
+.history-date input[type="date"] {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
   border: 0;
-  box-shadow: none;
-  background-color: transparent;
+  background: transparent;
 }
 
-.history-date select:focus {
-  border: 0;
-  background-color: transparent;
+.history-date:has(input:focus-visible) {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
-  box-shadow: none;
+  border-radius: 4px;
 }
 
 .history-split {

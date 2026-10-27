@@ -1,3 +1,4 @@
+use chrono::NaiveDate;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_window_state::{AppHandleExt, StateFlags};
@@ -5,7 +6,7 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 use tracker_core::{
     find_associate_tab, format_sheet_date, match_dropdown_option, month_abbrev, previous_month,
     Clock, DailyLimitOutcome, EditInput, Error, Field, GoogleSheet, LimitBand, Removal,
-    RowTemplate, SaveOutcome, SheetPort, SystemClock, TaskInput, DAILY_TARGET_MINUTES,
+    RowTemplate, SaveOutcome, SheetPort, SyncStatus, SystemClock, TaskInput, DAILY_TARGET_MINUTES,
     DAILY_WARNING_MINUTES, TEST_SPREADSHEET_ID,
 };
 use zeroize::Zeroize;
@@ -69,7 +70,7 @@ pub struct FieldErrorDto {
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SaveResponse {
-    Saved,
+    Saved { pending: bool },
     NeedsConfirmation { limit: LimitDto },
     Blocked { limit: LimitDto },
     Invalid { errors: Vec<FieldErrorDto> },
@@ -160,7 +161,9 @@ pub fn save_tasks(
         })
         .collect();
     match tracker.save_tasks(&inputs, acknowledge_daily_warning) {
-        Ok(SaveOutcome::Saved(_)) => SaveResponse::Saved,
+        Ok(SaveOutcome::Saved(entries)) => SaveResponse::Saved {
+            pending: entries.iter().any(|entry| entry.sync_status != SyncStatus::Synced),
+        },
         Ok(SaveOutcome::NeedsConfirmation(limit)) => SaveResponse::NeedsConfirmation {
             limit: limit_dto(limit),
         },
@@ -493,46 +496,39 @@ pub struct HistoryEntryDto {
 }
 
 #[derive(Serialize)]
-pub struct HistoryDayDto {
+pub struct HistoryDto {
     work_date: String,
     total_minutes: i64,
-    band: &'static str,
     entries: Vec<HistoryEntryDto>,
 }
 
-#[derive(Serialize)]
-pub struct HistoryDto {
-    days: Vec<HistoryDayDto>,
-}
-
 #[tauri::command]
-pub fn history(state: State<'_, AppState>) -> Result<HistoryDto, String> {
-    let days = state
+pub fn history(state: State<'_, AppState>, work_date: Option<String>) -> Result<HistoryDto, String> {
+    let date = match work_date.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => NaiveDate::parse_from_str(value, "%m-%d-%Y")
+            .map_err(|_| "Use a date in MM-DD-YYYY.".to_string())?,
+        None => state.tracker.current_work_date(),
+    };
+    let day = state
         .tracker
-        .history_days()
+        .history_day(date)
         .map_err(|error| error.to_string())?;
     Ok(HistoryDto {
-        days: days
+        work_date: format_sheet_date(day.work_date),
+        total_minutes: day.total_minutes,
+        entries: day
+            .entries
             .into_iter()
-            .map(|day| HistoryDayDto {
-                band: band_name(tracker_core::band_for_total(day.total_minutes)),
-                work_date: format_sheet_date(day.work_date),
-                total_minutes: day.total_minutes,
-                entries: day
-                    .entries
-                    .into_iter()
-                    .map(|entry| HistoryEntryDto {
-                        entry_id: entry.entry_id,
-                        subject_line: entry.subject_line,
-                        platform: entry.platform.as_str().to_string(),
-                        task_type: entry.task_type.as_str().to_string(),
-                        minutes: entry.minutes,
-                        notes: entry.notes.unwrap_or_default(),
-                        work_date: format_sheet_date(entry.work_date),
-                        sync_status: entry.sync_status.as_str().to_string(),
-                        pending_delete: entry.pending_delete,
-                    })
-                    .collect(),
+            .map(|entry| HistoryEntryDto {
+                entry_id: entry.entry_id,
+                subject_line: entry.subject_line,
+                platform: entry.platform.as_str().to_string(),
+                task_type: entry.task_type.as_str().to_string(),
+                minutes: entry.minutes,
+                notes: entry.notes.unwrap_or_default(),
+                work_date: format_sheet_date(entry.work_date),
+                sync_status: entry.sync_status.as_str().to_string(),
+                pending_delete: entry.pending_delete,
             })
             .collect(),
     })
@@ -564,7 +560,9 @@ pub fn save_edit(state: State<'_, AppState>, edit: EditPayload) -> SaveResponse 
         .tracker
         .edit_entry(&edit.entry_id, &input, edit.acknowledge_daily_warning)
     {
-        Ok(tracker_core::EditOutcome::Saved(_)) => SaveResponse::Saved,
+        Ok(tracker_core::EditOutcome::Saved(entry)) => SaveResponse::Saved {
+            pending: entry.sync_status != SyncStatus::Synced,
+        },
         Ok(tracker_core::EditOutcome::NeedsConfirmation(limit)) => {
             SaveResponse::NeedsConfirmation {
                 limit: limit_dto(limit),

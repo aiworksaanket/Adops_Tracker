@@ -109,6 +109,22 @@ impl<C: Clock> Tracker<C> {
         self.db.entries_on_date(&associate, work_date)
     }
 
+    /// One work day, including a day with no rows. The total is that day's minutes only.
+    pub fn history_day(&self, work_date: NaiveDate) -> Result<HistoryDay, Error> {
+        let entries = self.history(work_date)?;
+        let total_minutes = entries.iter().map(|entry| i64::from(entry.minutes)).sum();
+        Ok(HistoryDay {
+            work_date,
+            total_minutes,
+            entries,
+        })
+    }
+
+    /// The work day History shows when it opens. Before 6:00 AM local this is still yesterday.
+    pub fn current_work_date(&self) -> NaiveDate {
+        self.clock.work_date()
+    }
+
     /// All of this associate's entries, newest work day first.
     pub fn history_days(&self) -> Result<Vec<HistoryDay>, Error> {
         let associate = self.associate()?;

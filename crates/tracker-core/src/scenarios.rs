@@ -1,10 +1,11 @@
 use std::fs;
 
-use chrono::{NaiveDate, TimeZone, Utc};
+use chrono::{NaiveDate, NaiveTime, TimeZone, Utc};
 
 use crate::auth::{sample_service_account_key, Credentials, MemorySecretStore, SetupGap};
-use crate::clock::FixedClock;
+use crate::clock::{work_date_for, FixedClock};
 use crate::db::{Database, PendingWrite};
+use crate::format_sheet_date;
 use crate::model::{Platform, SyncStatus, TaskType, COMPLETED_STATUS};
 use crate::outcome::{EditOutcome, SaveOutcome};
 use crate::validation::{validate_task, EditInput, Field, TaskInput};
@@ -576,4 +577,124 @@ fn history_is_ordered_by_save_time_for_that_associate_and_date() {
     assert_eq!(history.len(), 2);
     assert!(history[0].save_order < history[1].save_order);
     assert_eq!(tracker.history(day.succ_opt().unwrap()).unwrap().len(), 0);
+}
+
+fn tracker_on(db: &Database, day: NaiveDate) -> Tracker<FixedClock> {
+    Tracker::new(
+        db.clone(),
+        FixedClock {
+            now: Utc.with_ymd_and_hms(2026, 10, 26, 16, 0, 0).unwrap(),
+            today: day,
+        },
+    )
+}
+
+fn date(year: i32, month: u32, day: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(year, month, day).unwrap()
+}
+
+#[test]
+fn history_opens_on_one_work_day_and_hides_the_other_days() {
+    let db = Database::open_in_memory().unwrap();
+    db.set_associate_name("Sanket").unwrap();
+    let monday = date(2026, 10, 26);
+    let tuesday = date(2026, 10, 27);
+    assert!(matches!(
+        tracker_on(&db, monday).save_tasks(&[task("Monday task", "15")], false),
+        Ok(SaveOutcome::Saved(_))
+    ));
+    let today = tracker_on(&db, tuesday);
+    assert!(matches!(
+        today.save_tasks(&[task("Tuesday task", "20")], false),
+        Ok(SaveOutcome::Saved(_))
+    ));
+
+    assert_eq!(today.current_work_date(), tuesday);
+    let opened = today.history_day(today.current_work_date()).unwrap();
+    assert_eq!(opened.entries.len(), 1);
+    assert_eq!(opened.entries[0].subject_line, "Tuesday task");
+    assert_eq!(format_sheet_date(opened.work_date), "10-27-2026");
+}
+
+#[test]
+fn history_keeps_a_one_am_entry_on_the_previous_work_day() {
+    let db = Database::open_in_memory().unwrap();
+    db.set_associate_name("Sanket").unwrap();
+    let calendar = date(2026, 10, 27);
+    let before_six = work_date_for(calendar, NaiveTime::from_hms_opt(1, 0, 0).unwrap());
+    let at_six = work_date_for(calendar, NaiveTime::from_hms_opt(6, 0, 0).unwrap());
+    assert_eq!(before_six, date(2026, 10, 26));
+    assert_eq!(at_six, calendar);
+
+    assert!(matches!(
+        tracker_on(&db, before_six).save_tasks(&[task("After midnight", "10")], false),
+        Ok(SaveOutcome::Saved(_))
+    ));
+    let morning = tracker_on(&db, at_six);
+    let previous = morning.history_day(before_six).unwrap();
+    let current = morning.history_day(at_six).unwrap();
+    assert_eq!(previous.entries.len(), 1);
+    assert_eq!(previous.entries[0].subject_line, "After midnight");
+    assert_eq!(format_sheet_date(previous.work_date), "10-26-2026");
+    assert!(current.entries.is_empty());
+}
+
+#[test]
+fn history_switches_between_work_days() {
+    let db = Database::open_in_memory().unwrap();
+    db.set_associate_name("Sanket").unwrap();
+    let monday = date(2026, 10, 26);
+    let tuesday = date(2026, 10, 27);
+    assert!(matches!(
+        tracker_on(&db, monday).save_tasks(&[task("Monday task", "15")], false),
+        Ok(SaveOutcome::Saved(_))
+    ));
+    let tracker = tracker_on(&db, tuesday);
+    assert!(matches!(
+        tracker.save_tasks(&[task("Tuesday task", "20")], false),
+        Ok(SaveOutcome::Saved(_))
+    ));
+
+    let first = tracker.history_day(monday).unwrap();
+    let second = tracker.history_day(tuesday).unwrap();
+    assert_eq!(first.entries[0].subject_line, "Monday task");
+    assert_eq!(format_sheet_date(first.work_date), "10-26-2026");
+    assert_eq!(second.entries[0].subject_line, "Tuesday task");
+    assert_eq!(format_sheet_date(second.work_date), "10-27-2026");
+}
+
+#[test]
+fn history_for_an_empty_day_has_no_entries_and_no_minutes() {
+    let tracker = open_tracker();
+    assert!(matches!(
+        tracker.save_tasks(&[task("Logged", "12")], false),
+        Ok(SaveOutcome::Saved(_))
+    ));
+    let empty = date(2026, 10, 18);
+    let day = tracker.history_day(empty).unwrap();
+    assert!(day.entries.is_empty());
+    assert_eq!(day.total_minutes, 0);
+    assert_eq!(format_sheet_date(day.work_date), "10-18-2026");
+}
+
+#[test]
+fn history_total_counts_only_the_selected_work_day() {
+    let db = Database::open_in_memory().unwrap();
+    db.set_associate_name("Sanket").unwrap();
+    let monday = date(2026, 10, 26);
+    let tuesday = date(2026, 10, 27);
+    assert!(matches!(
+        tracker_on(&db, monday).save_tasks(&[task("First", "40"), task("Second", "30")], false),
+        Ok(SaveOutcome::Saved(_))
+    ));
+    let tracker = tracker_on(&db, tuesday);
+    assert!(matches!(
+        tracker.save_tasks(&[task("Other day", "15")], false),
+        Ok(SaveOutcome::Saved(_))
+    ));
+
+    let day = tracker.history_day(monday).unwrap();
+    assert_eq!(day.entries.len(), 2);
+    assert_eq!(day.total_minutes, 70);
+    assert_eq!(tracker.history_day(tuesday).unwrap().total_minutes, 15);
 }

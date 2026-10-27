@@ -42,10 +42,9 @@ interface HistoryEntry {
   pending_delete: boolean;
 }
 
-interface HistoryDay {
+interface HistoryPayload {
   work_date: string;
   total_minutes: number;
-  band: string;
   entries: HistoryEntry[];
 }
 
@@ -85,7 +84,7 @@ interface LimitInfo {
 }
 
 type SaveResult =
-  | { kind: "saved" }
+  | { kind: "saved"; pending?: boolean }
   | { kind: "needs_confirmation"; limit: LimitInfo }
   | { kind: "blocked"; limit: LimitInfo }
   | { kind: "invalid"; errors: FieldError[] }
@@ -104,10 +103,10 @@ let pendingFocus: number | null = null;
 let errors: FieldError[] = [];
 let banner: { tone: "warn" | "block" | "error" | "note"; title: string; body: string } | null = null;
 let saving = false;
-let success = false;
 let shortcutNote = "";
 let importNote = "";
-let historyDays: HistoryDay[] = [];
+let historyEntries: HistoryEntry[] = [];
+let historyTotal = 0;
 let historyDate = "";
 let currentView: "entry" | "history" | "settings" | "eod" = "entry";
 let editingId = "";
@@ -413,7 +412,6 @@ function applySubjects(subjects: string[], note: string): void {
     focusMinutes();
     return;
   }
-  success = false;
   panel.classList.remove("is-success", "is-closing");
   errors = [];
   banner = null;
@@ -632,6 +630,7 @@ async function openHistory(): Promise<void> {
   confirmingDeleteId = "";
   historyErrors.clear();
   historyNote = "";
+  historyDate = "";
   await refreshSession();
   await loadHistory();
   scheduleFit();
@@ -639,21 +638,22 @@ async function openHistory(): Promise<void> {
 
 async function loadHistory(): Promise<void> {
   try {
-    const payload = await invoke<{ days: HistoryDay[] }>("history");
-    historyDays = payload.days;
+    const payload = await invoke<HistoryPayload>("history", historyDate ? { workDate: historyDate } : {});
+    historyDate = payload.work_date;
+    historyEntries = payload.entries;
+    historyTotal = payload.total_minutes;
     historyNote = "";
   } catch (error) {
-    historyDays = [];
+    historyEntries = [];
+    historyTotal = 0;
     historyNote = errorText(error);
   }
   paintHistory();
 }
 
 function paintHistory(): void {
-  const day = historyDays.find((item) => item.work_date === historyDate) ?? historyDays[0];
-  historyDate = day?.work_date ?? "";
   history.replaceChildren();
-  history.append(historyBar(day));
+  history.append(historyBar());
   if (historyNote) {
     const note = document.createElement("p");
     note.className = "error";
@@ -665,57 +665,54 @@ function paintHistory(): void {
   }
   const list = document.createElement("div");
   list.className = "history-list";
-  if (!day || day.entries.length === 0) {
+  if (historyEntries.length === 0) {
     const empty = document.createElement("p");
     empty.className = "muted";
-    empty.textContent = historyNote ? "" : "No entries yet.";
+    empty.textContent = historyNote ? "" : "No entries for this day.";
     if (!historyNote) {
       list.append(empty);
     }
   } else {
-    for (const entry of day.entries) {
+    for (const entry of historyEntries) {
       list.append(historyCard(entry));
     }
   }
   history.append(list);
 }
 
-function historyBar(day: HistoryDay | undefined): HTMLElement {
+function historyBar(): HTMLElement {
   const bar = document.createElement("div");
   bar.className = "history-bar";
   const dateLabel = document.createElement("label");
   dateLabel.className = "history-date";
   dateLabel.append(miniIcon(CALENDAR_ICON));
-  const select = document.createElement("select");
-  select.setAttribute("aria-label", "History day");
-  if (historyDays.length === 0) {
-    const option = document.createElement("option");
-    option.textContent = "No days yet";
-    select.append(option);
-    select.disabled = true;
-  } else {
-    for (const item of historyDays) {
-      const option = document.createElement("option");
-      option.value = item.work_date;
-      option.textContent = formatWorkDate(item.work_date);
-      option.selected = item.work_date === historyDate;
-      select.append(option);
+  const value = document.createElement("span");
+  value.className = "history-date-value";
+  value.setAttribute("aria-hidden", "true");
+  value.textContent = historyDate || "MM-DD-YYYY";
+  const input = document.createElement("input");
+  input.type = "date";
+  input.setAttribute("aria-label", "History day");
+  input.value = sheetDateToInput(historyDate);
+  input.addEventListener("change", () => {
+    const next = inputDateToSheet(input.value);
+    if (!next || next === input.value || next === historyDate) {
+      input.value = sheetDateToInput(historyDate);
+      return;
     }
-  }
-  select.addEventListener("change", () => {
-    historyDate = select.value;
+    historyDate = next;
     editingId = "";
     confirmingDeleteId = "";
-    paintHistory();
-    scheduleFit();
+    historyErrors.clear();
+    void loadHistory().then(scheduleFit);
   });
-  dateLabel.append(select);
+  dateLabel.append(value, input);
   const split = document.createElement("span");
   split.className = "history-split";
   split.setAttribute("aria-hidden", "true");
   const total = document.createElement("p");
   total.className = "history-total";
-  total.append(miniIcon(CLOCK_ICON), document.createTextNode(`${formatMinutes(day?.total_minutes ?? 0)} logged`));
+  total.append(miniIcon(CLOCK_ICON), document.createTextNode(`${formatMinutes(historyTotal)} logged`));
   bar.append(dateLabel, split, total);
   return bar;
 }
@@ -1284,11 +1281,11 @@ function paintActions(): void {
 
   const save = document.createElement("button");
   save.type = "button";
-  save.className = success ? "primary is-saved" : "primary";
+  save.className = "primary";
   const confirmingWarning = banner?.tone === "warn";
-  const label = saving ? "Saving…" : success ? "Saved" : drafts.length > 1 ? "Save all tasks" : "Save";
-  save.append(checkIcon(), document.createTextNode(label));
-  save.disabled = saving || success || banner?.tone === "block";
+  const label = drafts.length > 1 ? "Save all tasks" : "Save";
+  save.textContent = label;
+  save.disabled = saving || banner?.tone === "block";
   save.addEventListener("click", () => {
     void onSave(confirmingWarning);
   });
@@ -1311,20 +1308,42 @@ function paintActions(): void {
 }
 
 async function onSave(acknowledge: boolean): Promise<void> {
+  if (saving) {
+    return;
+  }
+  const save = actions.querySelector("button.primary");
+  if (!(save instanceof HTMLButtonElement)) {
+    return;
+  }
+  const count = drafts.length;
+  const payload = drafts.map((draft) => ({
+    subject_line: draft.subject,
+    platform: draft.platform,
+    minutes: draft.minutes,
+    task_type: draft.taskType,
+    notes: draft.notes,
+  }));
   saving = true;
-  paintActions();
+  save.disabled = true;
+  lockSaveWidth(save, savedLabel(count));
+  if (!reduceMotion) {
+    save.animate([{ transform: "scale(1)" }, { transform: "scale(0.97)" }], {
+      duration: 80,
+      easing: "ease-out",
+      fill: "forwards",
+    });
+    await wait(80);
+    save.getAnimations().forEach((animation) => animation.cancel());
+  }
+  showSaveSpinner(save);
   let result: SaveResult;
   try {
-    result = await invoke<SaveResult>("save_tasks", {
-      tasks: drafts.map((draft) => ({
-        subject_line: draft.subject,
-        platform: draft.platform,
-        minutes: draft.minutes,
-        task_type: draft.taskType,
-        notes: draft.notes,
-      })),
+    const pendingSave = invoke<SaveResult>("save_tasks", {
+      tasks: payload,
       acknowledgeDailyWarning: acknowledge,
     });
+    const [settled] = await Promise.all([pendingSave, wait(reduceMotion ? 0 : 200)]);
+    result = settled;
   } catch (error) {
     saving = false;
     banner = {
@@ -1333,25 +1352,29 @@ async function onSave(acknowledge: boolean): Promise<void> {
       body: error instanceof Error ? error.message : "The save could not be completed.",
     };
     paint();
+    shakeSaveButton();
+    return;
+  }
+  if (result.kind === "saved") {
+    errors = [];
+    banner = null;
+    const pending = result.pending !== false;
+    showSavedFace(save, savedLabel(count), pending);
+    if (pending) {
+      showPendingNote();
+    }
+    await wait(reduceMotion ? 80 : 250);
+    await playSavedLeave();
+    saving = false;
+    await closePanel(true);
     return;
   }
   saving = false;
-  errors = [];
-  banner = null;
-  if (result.kind === "saved") {
-    success = true;
-    panel.classList.add("is-success");
-    paintChrome();
-    paintActions();
-    window.setTimeout(() => {
-      void closePanel();
-    }, reduceMotion ? 0 : 750);
-    return;
-  }
   if (result.kind === "invalid") {
     errors = result.errors;
     paint();
     focusFirstInvalid();
+    shakeSaveButton();
     return;
   }
   if (result.kind === "missing_associate") {
@@ -1377,27 +1400,145 @@ async function onSave(acknowledge: boolean): Promise<void> {
       body: `${formatMinutes(result.limit.current_total)} logged, ${formatMinutes(result.limit.new_minutes)} new, ${formatMinutes(result.limit.projected_total)} projected, ${formatMinutes(result.limit.overage_minutes)} over. Lower the minutes or remove a task.`,
     };
     paint();
+    shakeSaveButton();
     return;
   }
   banner = { tone: "error", title: "Could not save", body: result.message };
   paint();
+  shakeSaveButton();
 }
 
-async function closePanel(): Promise<void> {
+function savedLabel(count: number): string {
+  return count > 1 ? `Saved ${count} tasks` : "Saved";
+}
+
+function lockSaveWidth(button: HTMLButtonElement, label: string): void {
+  const probe = button.cloneNode(false) as HTMLButtonElement;
+  probe.className = "primary is-saved";
+  probe.style.position = "absolute";
+  probe.style.visibility = "hidden";
+  probe.style.width = "auto";
+  probe.append(saveCheck(), document.createTextNode(label));
+  button.parentElement?.append(probe);
+  const width = Math.max(button.getBoundingClientRect().width, probe.getBoundingClientRect().width);
+  probe.remove();
+  button.style.width = `${Math.ceil(width)}px`;
+}
+
+function showSaveSpinner(button: HTMLButtonElement): void {
+  button.className = "primary is-saving";
+  button.replaceChildren();
+  const spinner = document.createElement("span");
+  spinner.className = "save-spinner";
+  spinner.setAttribute("aria-hidden", "true");
+  button.append(spinner);
+  button.setAttribute("aria-label", "Saving");
+}
+
+function showSavedFace(button: HTMLButtonElement, label: string, pending: boolean): void {
+  button.className = pending ? "primary is-pending" : "primary is-saved";
+  const mark = saveCheck();
+  button.replaceChildren(mark, document.createTextNode(label));
+  button.setAttribute("aria-label", label);
+  const path = mark.querySelector(".save-check-path");
+  if (!(path instanceof SVGPathElement)) {
+    return;
+  }
+  if (reduceMotion) {
+    path.style.strokeDashoffset = "0";
+    return;
+  }
+  path.animate([{ strokeDashoffset: "1" }, { strokeDashoffset: "0" }], {
+    duration: 250,
+    easing: "ease-out",
+    fill: "forwards",
+  });
+}
+
+function showPendingNote(): void {
+  const group = actions.querySelector(".save-group");
+  if (!group || group.querySelector(".save-pending")) {
+    return;
+  }
+  const note = document.createElement("p");
+  note.className = "save-pending";
+  note.textContent = "Saved – will sync";
+  group.append(note);
+}
+
+function shakeSaveButton(): void {
+  if (reduceMotion) {
+    return;
+  }
+  const save = actions.querySelector("button.primary");
+  if (!(save instanceof HTMLButtonElement)) {
+    return;
+  }
+  save.animate(
+    [
+      { transform: "translateX(0)", offset: 0 },
+      { transform: "translateX(-4px)", offset: 0.125 },
+      { transform: "translateX(4px)", offset: 0.375 },
+      { transform: "translateX(-4px)", offset: 0.625 },
+      { transform: "translateX(4px)", offset: 0.875 },
+      { transform: "translateX(0)", offset: 1 },
+    ],
+    { duration: 200, easing: "linear" },
+  );
+}
+
+async function playSavedLeave(): Promise<void> {
+  const cards = Array.from(tasks.querySelectorAll(".card")).filter((card): card is HTMLElement => card instanceof HTMLElement);
+  if (reduceMotion) {
+    tasks.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 120, fill: "forwards" });
+    await wait(120);
+    return;
+  }
+  for (const card of cards) {
+    card.animate(
+      [
+        { opacity: 1, transform: "translateY(0)" },
+        { opacity: 0, transform: "translateY(-7px)" },
+      ],
+      { duration: 200, easing: "cubic-bezier(0.16, 1, 0.3, 1)", fill: "forwards" },
+    );
+  }
+  await wait(200);
+}
+
+function saveCheck(): SVGSVGElement {
+  const icon = svg(
+    '<path class="save-check-path" pathLength="1" d="M3.5 8.2l3 3 6-6.4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>',
+  );
+  icon.classList.add("save-check");
+  return icon;
+}
+
+function wait(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, ms);
+  });
+}
+
+async function closePanel(gentle = false): Promise<void> {
   if (panel.classList.contains("is-closing")) {
     return;
   }
   panel.classList.add("is-closing");
+  if (gentle && reduceMotion) {
+    panel.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 160, fill: "forwards" });
+  }
   window.setTimeout(() => {
     void invoke("hide_panel");
-    success = false;
+    saving = false;
     banner = null;
     errors = [];
     importNote = "";
     drafts = [blankDraft()];
     panel.classList.remove("is-closing", "is-success");
+    panel.style.removeProperty("opacity");
     paint();
-  }, reduceMotion ? 0 : 160);
+  }, reduceMotion ? (gentle ? 160 : 0) : gentle ? 220 : 160);
 }
 
 function field(
@@ -1672,10 +1813,6 @@ function plusIcon(): HTMLElement {
   circle.setAttribute("aria-hidden", "true");
   circle.append(svg('<path d="M8 4v8M4 8h8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>'));
   return circle;
-}
-
-function checkIcon(): SVGSVGElement {
-  return svg('<path d="M3.5 8.2l3 3 6-6.4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>');
 }
 
 function svg(body: string): SVGSVGElement {
