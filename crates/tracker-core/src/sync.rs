@@ -33,6 +33,16 @@ pub trait SheetPort {
     /// Copy `source_title` to `new_title`, then clear the copied task rows.
     /// An existing tab is left as it is. This never deletes or renames a tab.
     fn duplicate_month_tab(&mut self, source_title: &str, new_title: &str) -> Result<(), Error>;
+    /// Copy a month tab. `index` is where the new tab should sit. An existing tab is left as it is.
+    fn duplicate_month_tab_at(
+        &mut self,
+        source_title: &str,
+        new_title: &str,
+        index: Option<usize>,
+    ) -> Result<(), Error> {
+        let _ = index;
+        self.duplicate_month_tab(source_title, new_title)
+    }
     /// Point a broken Mins total at the rows above the footer. A healthy sum is left as it is.
     fn repair_totals(&mut self, _title: &str, _written_row: i64) -> Result<(), Error> {
         Ok(())

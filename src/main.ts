@@ -617,7 +617,8 @@ async function openEod(): Promise<void> {
 }
 
 async function copyEod(part: "subject" | "body"): Promise<void> {
-  const text = part === "subject" ? eodSubject.value : eodBody.value;
+  const raw = part === "subject" ? eodSubject.value : eodBody.value;
+  const text = raw.replace(/\r?\n/g, "\r\n");
   try {
     await invoke("copy_text", { text });
     eodStatus.textContent = part === "subject" ? "Subject copied." : "Body copied.";

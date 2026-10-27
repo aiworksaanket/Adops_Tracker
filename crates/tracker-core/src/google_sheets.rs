@@ -609,12 +609,24 @@ impl SheetPort for GoogleSheet {
     }
 
     fn duplicate_month_tab(&mut self, source_title: &str, new_title: &str) -> Result<(), Error> {
+        self.duplicate_month_tab_at(source_title, new_title, None)
+    }
+
+    fn duplicate_month_tab_at(
+        &mut self,
+        source_title: &str,
+        new_title: &str,
+        index: Option<usize>,
+    ) -> Result<(), Error> {
         let titles = self.tab_titles()?;
         if titles.iter().any(|title| title == new_title) {
             return Ok(());
         }
         let source_id = self.sheet_id(source_title)?;
-        if let Err(error) = self.batch(duplicate_sheet_body(source_id, new_title)) {
+        if let Err(error) = self.batch(duplicate_sheet_body(source_id, new_title, index)) {
+            if already_exists(&error) {
+                return Ok(());
+            }
             let titles = self.tab_titles()?;
             if titles.iter().any(|title| title == new_title) {
                 return Ok(());
@@ -625,15 +637,27 @@ impl SheetPort for GoogleSheet {
     }
 }
 
-fn duplicate_sheet_body(source_sheet_id: i64, new_title: &str) -> serde_json::Value {
+fn duplicate_sheet_body(
+    source_sheet_id: i64,
+    new_title: &str,
+    index: Option<usize>,
+) -> serde_json::Value {
+    let mut request = serde_json::json!({
+        "sourceSheetId": source_sheet_id,
+        "newSheetName": new_title
+    });
+    if let Some(index) = index {
+        request["insertSheetIndex"] = serde_json::json!(index);
+    }
     json!({
         "requests": [{
-            "duplicateSheet": {
-                "sourceSheetId": source_sheet_id,
-                "newSheetName": new_title
-            }
+            "duplicateSheet": request
         }]
     })
+}
+
+fn already_exists(error: &Error) -> bool {
+    error.to_string().to_ascii_lowercase().contains("already exists")
 }
 
 fn insert_requests(sheet_id: i64, start: i64) -> Vec<serde_json::Value> {

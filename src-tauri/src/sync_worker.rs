@@ -4,8 +4,8 @@ use std::time::Duration;
 use chrono::Utc;
 use tauri::{AppHandle, Emitter, Manager};
 use tracker_core::{
-    dismiss_retired_footer_notice, flush_pending, prepare_sync, GoogleSheet, SecretKey,
-    TEST_SPREADSHEET_ID,
+    dismiss_retired_footer_notice, flush_pending, prepare_sync, sync_after_month_tabs, GoogleSheet,
+    SecretKey, SystemClock, TEST_SPREADSHEET_ID,
 };
 
 use crate::state::AppState;
@@ -69,6 +69,11 @@ fn sync_with_key(db: &tracker_core::Database, key: SecretKey) -> Result<bool, St
     let mut sheet = GoogleSheet::connect(TEST_SPREADSHEET_ID, key.expose())
         .map_err(|error| error.to_string())?;
     drop(key);
+    let work_date = SystemClock.work_date();
+    if let Some(name) = db.configured_associate().map_err(|error| error.to_string())? {
+        return sync_after_month_tabs(db, &mut sheet, &name, work_date, Utc::now())
+            .map_err(|error| error.to_string());
+    }
     let outcomes = flush_pending(db, &mut sheet, Utc::now()).map_err(|error| error.to_string())?;
     Ok(!outcomes.is_empty())
 }

@@ -1,6 +1,23 @@
+use std::collections::HashMap;
+
 use chrono::{Datelike, NaiveDate};
 
 use crate::model::{Entry, Platform, SyncStatus, TaskType};
+
+/// Extra names that should display as one canonical platform. Add a row to extend this.
+const PLATFORM_ALIASES: &[(&str, &str)] = &[
+    ("dv360", "DV360"),
+    ("display & video 360", "DV360"),
+    ("cm360", "CM360"),
+    ("campaign manager 360", "CM360"),
+    ("meta", "Facebook"),
+    ("fb", "Facebook"),
+    ("facebook", "Facebook"),
+    ("google ads", "GoogleAds"),
+    ("googleads", "GoogleAds"),
+    ("youtube", "YouTube"),
+    ("you tube", "YouTube"),
+];
 
 const INTRO: &str = "Hi Team,\n\nPlease find today\u{2019}s updates below:";
 
@@ -22,31 +39,62 @@ pub fn eod_subject(work_date: NaiveDate) -> String {
     )
 }
 
+/// One saved task as the email may read it. Strings stay raw until normalize.
+#[derive(Debug, Clone)]
+struct EodSource {
+    entry_id: String,
+    subject_line: String,
+    platform: String,
+    task_type: String,
+    minutes: String,
+    notes: Option<String>,
+    eod_only: bool,
+    pending_delete: bool,
+    sync_status: SyncStatus,
+}
+
+/// Display copy used for grouping. Saved rows are not changed.
+#[derive(Debug, Clone)]
+struct DisplayTask {
+    entry_id: String,
+    subject: String,
+    platform: Option<Platform>,
+    task_type: Option<TaskType>,
+    /// Positive whole minutes. Blank, zero, and bad values stay unset and are not printed.
+    #[allow(dead_code)]
+    minutes: Option<u32>,
+    notes: Option<String>,
+    eod_only: bool,
+    sync_status: SyncStatus,
+}
+
 /// Build the email from local entries already limited to one associate and work day.
 ///
 /// Entries waiting to be deleted are left out. Queued and Needs review rows stay in
 /// the body. The notice is separate and is not part of the copied text.
 pub fn render_eod(work_date: NaiveDate, entries: &[Entry]) -> EodDraft {
-    let included: Vec<&Entry> = entries
+    let sources: Vec<EodSource> = entries.iter().map(EodSource::from_entry).collect();
+    render_sources(work_date, &sources)
+}
+
+fn render_sources(work_date: NaiveDate, sources: &[EodSource]) -> EodDraft {
+    let tasks = normalize_for_eod(sources);
+    let queued = tasks
         .iter()
-        .filter(|entry| !entry.pending_delete)
-        .collect();
-    let queued = included
-        .iter()
-        .filter(|entry| entry.sync_status == SyncStatus::Queued)
+        .filter(|task| task.sync_status == SyncStatus::Queued)
         .count();
-    let needs_review = included
+    let needs_review = tasks
         .iter()
-        .filter(|entry| entry.sync_status == SyncStatus::NeedsReview)
+        .filter(|task| task.sync_status == SyncStatus::NeedsReview)
         .count();
     let mut sections = Vec::new();
     for task_type in [TaskType::Qa, TaskType::Trafficking, TaskType::PreviewLinkQa] {
         let mut platforms = Vec::new();
-        for entry in &included {
-            if !is_campaign_task(entry) || entry.task_type != Some(task_type) {
+        for task in &tasks {
+            if !is_campaign_task(task) || task.task_type != Some(task_type) {
                 continue;
             }
-            let Some(platform) = entry.platform else {
+            let Some(platform) = task.platform else {
                 continue;
             };
             if !platforms.contains(&platform) {
@@ -55,26 +103,25 @@ pub fn render_eod(work_date: NaiveDate, entries: &[Entry]) -> EodDraft {
         }
         for platform in platforms {
             let mut lines = vec![fixed_heading(task_type, platform)];
-            for entry in &included {
-                if is_campaign_task(entry)
-                    && entry.task_type == Some(task_type)
-                    && entry.platform == Some(platform)
+            for task in &tasks {
+                if is_campaign_task(task)
+                    && task.task_type == Some(task_type)
+                    && task.platform == Some(platform)
                 {
-                    lines.push(fixed_bullet(entry));
+                    lines.push(fixed_bullet(task));
                 }
             }
             sections.push(lines.join("\n"));
         }
     }
-    let additional: Vec<&Entry> = included
+    let additional: Vec<&DisplayTask> = tasks
         .iter()
-        .copied()
-        .filter(|entry| !(is_campaign_task(entry) && is_fixed(entry.task_type)))
+        .filter(|task| !(is_campaign_task(task) && is_fixed(task.task_type)))
         .collect();
     if !additional.is_empty() {
         let mut lines = vec!["Additional Tasks:".to_string()];
-        for entry in additional {
-            lines.push(additional_bullet(entry));
+        for task in additional {
+            lines.push(additional_bullet(task));
         }
         sections.push(lines.join("\n"));
     }
@@ -85,28 +132,130 @@ pub fn render_eod(work_date: NaiveDate, entries: &[Entry]) -> EodDraft {
     };
     EodDraft {
         subject: eod_subject(work_date),
-        body,
+        body: windows_newlines(&body),
         notice: unsynced_notice(queued, needs_review),
     }
 }
 
-/// A campaign row starts with "Multicultural" and names a real platform.
+fn normalize_for_eod(sources: &[EodSource]) -> Vec<DisplayTask> {
+    let mut tasks = Vec::new();
+    let mut index_of = HashMap::<String, usize>::new();
+    for source in sources {
+        if source.pending_delete || source.entry_id.trim().is_empty() {
+            continue;
+        }
+        let task = DisplayTask::from_source(source);
+        if let Some(&index) = index_of.get(&task.entry_id) {
+            if pending_or_failed(&task) && !pending_or_failed(&tasks[index]) {
+                tasks[index] = task;
+            }
+            continue;
+        }
+        index_of.insert(task.entry_id.clone(), tasks.len());
+        tasks.push(task);
+    }
+    tasks
+}
+
+fn pending_or_failed(task: &DisplayTask) -> bool {
+    matches!(
+        task.sync_status,
+        SyncStatus::Queued | SyncStatus::NeedsReview
+    )
+}
+
+fn windows_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+/// A campaign row starts with Multicultural and names a real platform.
 /// EOD-only summaries, Platform None, and a blank platform stay out.
-fn is_campaign_task(entry: &Entry) -> bool {
-    if entry.eod_only {
+fn is_campaign_task(task: &DisplayTask) -> bool {
+    if task.eod_only {
         return false;
     }
-    let Some(platform) = entry.platform else {
+    let Some(platform) = task.platform else {
         return false;
     };
     if platform == Platform::None {
         return false;
     }
-    entry
-        .subject_line
-        .trim_start()
-        .get(.."Multicultural".len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("Multicultural"))
+    multicultural_subject(&task.subject)
+}
+
+fn multicultural_subject(subject: &str) -> bool {
+    let folded = subject.trim_start().to_ascii_lowercase();
+    folded.starts_with("multicultural")
+        || folded.starts_with("multi-cultural")
+        || folded.starts_with("multi cultural")
+}
+
+fn normalize_subject(raw: &str) -> String {
+    let spaced = raw.replace('\u{00a0}', " ").replace('\t', " ");
+    let mut collapsed = String::new();
+    let mut previous_space = false;
+    for character in spaced.chars() {
+        if character == ' ' {
+            if !previous_space {
+                collapsed.push(' ');
+            }
+            previous_space = true;
+        } else {
+            collapsed.push(character);
+            previous_space = false;
+        }
+    }
+    let mut rest = collapsed.trim();
+    loop {
+        let Some(first) = rest.chars().next() else {
+            break;
+        };
+        if matches!(first, '•' | '-' | '*' | '"' | '\'') {
+            rest = rest[first.len_utf8()..].trim_start();
+            continue;
+        }
+        break;
+    }
+    rest.to_string()
+}
+
+fn normalize_platform(raw: &str) -> Option<Platform> {
+    let folded = raw
+        .trim()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if folded.is_empty() || folded == "none" || folded == "n/a" {
+        return None;
+    }
+    if let Some((_, canonical)) = PLATFORM_ALIASES.iter().find(|(alias, _)| *alias == folded) {
+        return Platform::parse(canonical);
+    }
+    Platform::all()
+        .into_iter()
+        .find(|item| item.as_str().eq_ignore_ascii_case(raw.trim()))
+}
+
+fn normalize_task_type(raw: &str) -> Option<TaskType> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    TaskType::all()
+        .into_iter()
+        .find(|item| item.as_str().eq_ignore_ascii_case(trimmed))
+}
+
+fn normalize_minutes(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    match trimmed.parse::<u32>() {
+        Ok(value) if value > 0 => Some(value),
+        _ => None,
+    }
 }
 
 fn is_fixed(task_type: Option<TaskType>) -> bool {
@@ -128,16 +277,57 @@ fn fixed_heading(task_type: TaskType, platform: Platform) -> String {
     }
 }
 
-fn fixed_bullet(entry: &Entry) -> String {
-    with_notes(&format!("- {}", entry.subject_line), entry.notes.as_deref())
+fn fixed_bullet(task: &DisplayTask) -> String {
+    with_notes(&format!("- {}", task.subject), task.notes.as_deref())
 }
 
-fn additional_bullet(entry: &Entry) -> String {
-    let line = match entry.task_type {
-        Some(task_type) => format!("- {} ({})", entry.subject_line, task_type.as_str()),
-        None => format!("- {}", entry.subject_line),
+fn additional_bullet(task: &DisplayTask) -> String {
+    let line = match task.task_type {
+        Some(task_type) => format!("- {} ({})", task.subject, task_type.as_str()),
+        None => format!("- {}", task.subject),
     };
-    with_notes(&line, entry.notes.as_deref())
+    with_notes(&line, task.notes.as_deref())
+}
+
+impl EodSource {
+    fn from_entry(entry: &Entry) -> Self {
+        Self {
+            entry_id: entry.entry_id.clone(),
+            subject_line: entry.subject_line.clone(),
+            platform: entry
+                .platform
+                .map(|value| value.as_str().to_string())
+                .unwrap_or_default(),
+            task_type: entry
+                .task_type
+                .map(|value| value.as_str().to_string())
+                .unwrap_or_default(),
+            minutes: if entry.minutes == 0 {
+                String::new()
+            } else {
+                entry.minutes.to_string()
+            },
+            notes: entry.notes.clone(),
+            eod_only: entry.eod_only,
+            pending_delete: entry.pending_delete,
+            sync_status: entry.sync_status,
+        }
+    }
+}
+
+impl DisplayTask {
+    fn from_source(source: &EodSource) -> Self {
+        Self {
+            entry_id: source.entry_id.clone(),
+            subject: normalize_subject(&source.subject_line),
+            platform: normalize_platform(&source.platform),
+            task_type: normalize_task_type(&source.task_type),
+            minutes: normalize_minutes(&source.minutes),
+            notes: source.notes.clone(),
+            eod_only: source.eod_only,
+            sync_status: source.sync_status,
+        }
+    }
 }
 
 fn with_notes(line: &str, notes: Option<&str>) -> String {
@@ -190,7 +380,9 @@ mod tests {
     use chrono::{NaiveDate, NaiveTime, TimeZone, Utc};
 
     fn sample(entries: &[Entry]) -> EodDraft {
-        render_eod(NaiveDate::from_ymd_opt(2026, 10, 19).unwrap(), entries)
+        let mut draft = render_eod(NaiveDate::from_ymd_opt(2026, 10, 19).unwrap(), entries);
+        draft.body = draft.body.replace("\r\n", "\n");
+        draft
     }
 
     fn row(
@@ -544,7 +736,7 @@ mod tests {
         ]);
         assert!(draft
             .body
-            .contains("Performed QA for the below Campaigns on DV360:\n-   multicultural Evening Flight"));
+            .contains("Performed QA for the below Campaigns on DV360:\n- multicultural Evening Flight"));
         assert!(draft.body.contains(
             "Performed QA for the below Campaigns on Facebook:\n- MULTICULTURAL Morning Flight"
         ));
@@ -654,7 +846,193 @@ mod tests {
         assert_eq!(draft.body.matches("Multicultural Local Recap").count(), 1);
         assert_eq!(
             draft.body,
-            "Hi Team,\n\nPlease find today\u{2019}s updates below:\n\nPerformed QA for the below Campaigns on DV360:\n- Multicultural Spring Flight\n\nPerformed QA for the below Campaigns on CM360:\n-   multicultural Evening Flight\n\nTrafficked Below Campaigns on Facebook:\n- Multicultural Launch\n\nPerformed Preview links QA for the below Campaigns on YouTube:\n- Multicultural Preview Set\n\nAdditional Tasks:\n- Multicultural Local Recap (QA) - sent\n- Multicultural Missing Platform (Trafficking)\n- Checked Pacing Doc - Tier 2 (QA)\n- Built the placement list (Trafficking)\n- Multicultural Office Hours (QA)"
+            "Hi Team,\n\nPlease find today\u{2019}s updates below:\n\nPerformed QA for the below Campaigns on DV360:\n- Multicultural Spring Flight\n\nPerformed QA for the below Campaigns on CM360:\n- multicultural Evening Flight\n\nTrafficked Below Campaigns on Facebook:\n- Multicultural Launch\n\nPerformed Preview links QA for the below Campaigns on YouTube:\n- Multicultural Preview Set\n\nAdditional Tasks:\n- Multicultural Local Recap (QA) - sent\n- Multicultural Missing Platform (Trafficking)\n- Checked Pacing Doc - Tier 2 (QA)\n- Built the placement list (Trafficking)\n- Multicultural Office Hours (QA)"
         );
+    }
+
+    fn source(
+        id: &str,
+        subject: &str,
+        platform: &str,
+        task_type: &str,
+        minutes: &str,
+        status: SyncStatus,
+    ) -> EodSource {
+        EodSource {
+            entry_id: id.to_string(),
+            subject_line: subject.to_string(),
+            platform: platform.to_string(),
+            task_type: task_type.to_string(),
+            minutes: minutes.to_string(),
+            notes: None,
+            eod_only: false,
+            pending_delete: false,
+            sync_status: status,
+        }
+    }
+
+    #[test]
+    fn subjects_are_trimmed_for_display_and_saved_text_is_not_required_to_change() {
+        assert_eq!(
+            normalize_subject(" \u{00a0}•\t\"- * 'Multicultural  Launch  ' "),
+            "Multicultural Launch '"
+        );
+        assert_eq!(normalize_subject("Checked  Pacing\tDoc"), "Checked Pacing Doc");
+    }
+
+    #[test]
+    fn multi_cultural_spellings_are_campaigns_on_a_real_platform() {
+        for subject in ["Multi-cultural Flight", "Multi cultural Flight", "MULTICULTURAL Flight"] {
+            let draft = render_sources(
+                NaiveDate::from_ymd_opt(2026, 10, 19).unwrap(),
+                &[source("id-1", subject, "DV360", "QA", "10", SyncStatus::Synced)],
+            );
+            assert!(
+                draft.body.replace("\r\n", "\n").contains(&format!(
+                    "Performed QA for the below Campaigns on DV360:\n- {subject}"
+                )),
+                "{subject}"
+            );
+        }
+    }
+
+    #[test]
+    fn platform_aliases_use_one_name_and_blank_values_are_not_a_platform() {
+        assert_eq!(normalize_platform("dv360"), Some(Platform::Dv360));
+        assert_eq!(normalize_platform("Display & Video 360"), Some(Platform::Dv360));
+        assert_eq!(normalize_platform("cm360"), Some(Platform::Cm360));
+        assert_eq!(normalize_platform("Campaign Manager 360"), Some(Platform::Cm360));
+        assert_eq!(normalize_platform("Meta"), Some(Platform::Facebook));
+        assert_eq!(normalize_platform("FB"), Some(Platform::Facebook));
+        assert_eq!(normalize_platform("facebook"), Some(Platform::Facebook));
+        assert_eq!(normalize_platform(""), None);
+        assert_eq!(normalize_platform("None"), None);
+        assert_eq!(normalize_platform("N/A"), None);
+        let draft = render_sources(
+            NaiveDate::from_ymd_opt(2026, 10, 19).unwrap(),
+            &[source(
+                "id-1",
+                "Multicultural Flight",
+                "Meta",
+                "qa",
+                "10",
+                SyncStatus::Synced,
+            )],
+        );
+        assert!(draft.body.contains("on Facebook:"));
+        assert!(!draft.body.contains("on Meta"));
+        assert!(!draft.body.contains("on None"));
+    }
+
+    #[test]
+    fn unknown_or_blank_task_types_stay_under_additional_tasks() {
+        assert_eq!(normalize_task_type("qa"), Some(TaskType::Qa));
+        assert_eq!(normalize_task_type("preview link qa"), Some(TaskType::PreviewLinkQa));
+        assert_eq!(normalize_task_type(""), None);
+        assert_eq!(normalize_task_type("Not a type"), None);
+        let draft = render_sources(
+            NaiveDate::from_ymd_opt(2026, 10, 19).unwrap(),
+            &[source(
+                "id-1",
+                "Multicultural Flight",
+                "DV360",
+                "mystery",
+                "10",
+                SyncStatus::Synced,
+            )],
+        );
+        let body = draft.body.replace("\r\n", "\n");
+        assert!(body.contains("Additional Tasks:\n- Multicultural Flight"));
+        assert!(!body.contains("Performed QA"));
+    }
+
+    #[test]
+    fn minutes_keep_whole_numbers_and_show_nothing_for_blank_zero_or_junk() {
+        assert_eq!(normalize_minutes("10"), Some(10));
+        assert_eq!(normalize_minutes(" 15 "), Some(15));
+        assert_eq!(normalize_minutes(""), None);
+        assert_eq!(normalize_minutes("0"), None);
+        assert_eq!(normalize_minutes("10.5"), None);
+        assert_eq!(normalize_minutes("soon"), None);
+        let draft = render_sources(
+            NaiveDate::from_ymd_opt(2026, 10, 19).unwrap(),
+            &[
+                source("id-1", "Checked Pacing Doc - Tier 2", "None", "QA", "0", SyncStatus::Synced),
+                source("id-2", "Notes only", "None", "QA", "soon", SyncStatus::Synced),
+            ],
+        );
+        assert!(!draft.body.contains("0 min"));
+        assert!(!draft.body.contains("soon"));
+        assert!(draft.body.contains("Checked Pacing Doc - Tier 2"));
+        assert!(draft.body.contains("Notes only"));
+    }
+
+    #[test]
+    fn identical_subjects_with_different_entry_ids_both_appear() {
+        let draft = render_sources(
+            NaiveDate::from_ymd_opt(2026, 10, 19).unwrap(),
+            &[
+                source("id-him", "Multicultural_Flight_DV360 - HIM", "DV360", "QA", "10", SyncStatus::Synced),
+                source("id-pun", "Multicultural_Flight_DV360 - PUN", "DV360", "QA", "12", SyncStatus::Synced),
+                source("id-a", "Same subject", "DV360", "QA", "10", SyncStatus::Synced),
+                source("id-b", "Same subject", "DV360", "QA", "10", SyncStatus::Synced),
+            ],
+        );
+        let body = draft.body.replace("\r\n", "\n");
+        assert_eq!(body.matches("Multicultural_Flight_DV360 - HIM").count(), 1);
+        assert_eq!(body.matches("Multicultural_Flight_DV360 - PUN").count(), 1);
+        assert_eq!(body.matches("- Same subject").count(), 2);
+    }
+
+    #[test]
+    fn the_same_entry_id_from_the_sheet_and_the_local_queue_appears_once() {
+        let mut sheet = source(
+            "same-id",
+            "Multicultural Old",
+            "DV360",
+            "QA",
+            "10",
+            SyncStatus::Synced,
+        );
+        let mut local = source(
+            "same-id",
+            "Multicultural Current",
+            "DV360",
+            "QA",
+            "10",
+            SyncStatus::Queued,
+        );
+        sheet.notes = Some("sheet".into());
+        local.notes = Some("local".into());
+        let draft = render_sources(
+            NaiveDate::from_ymd_opt(2026, 10, 19).unwrap(),
+            &[sheet, local],
+        );
+        let body = draft.body.replace("\r\n", "\n");
+        assert_eq!(body.matches("same-id").count(), 0);
+        assert_eq!(body.matches("Multicultural Current").count(), 1);
+        assert!(!body.contains("Multicultural Old"));
+        assert!(body.contains("local"));
+    }
+
+    #[test]
+    fn pending_and_failed_rows_stay_in_the_email() {
+        let draft = sample(&[
+            row(1, "Multicultural Flight", Platform::Dv360, TaskType::Qa, None, SyncStatus::Queued),
+            row(2, "Needs a look", Platform::None, TaskType::Qa, None, SyncStatus::NeedsReview),
+        ]);
+        assert!(draft.body.contains("Multicultural Flight"));
+        assert!(draft.body.contains("Needs a look"));
+        assert!(draft.notice.is_some());
+    }
+
+    #[test]
+    fn the_copied_body_uses_windows_line_endings() {
+        let draft = render_eod(
+            NaiveDate::from_ymd_opt(2026, 10, 19).unwrap(),
+            &[row(1, "Checked Pacing Doc - Tier 2", Platform::None, TaskType::Qa, None, SyncStatus::Synced)],
+        );
+        assert!(draft.body.contains("\r\n"));
+        assert!(!draft.body.replace("\r\n", "").contains('\n'));
     }
 }
