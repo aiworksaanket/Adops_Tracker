@@ -33,6 +33,7 @@ fn task(subject: &str, minutes: &str) -> TaskInput {
         minutes: minutes.to_string(),
         task_type: "QA".to_string(),
         notes: String::new(),
+        eod_only: false,
     }
 }
 
@@ -44,6 +45,7 @@ fn edit(subject: &str, platform: &str, minutes: &str, task_type: &str) -> EditIn
         task_type: task_type.to_string(),
         notes: String::new(),
         work_date: "10-19-2026".to_string(),
+        eod_only: false,
     }
 }
 
@@ -214,8 +216,8 @@ fn editing_minutes_uses_the_same_limit() {
         panic!("edit should save");
     };
     assert_eq!(entry.minutes, 520);
-    assert_eq!(entry.platform, Platform::Dv360);
-    assert_eq!(entry.task_type, TaskType::Trafficking);
+    assert_eq!(entry.platform, Some(Platform::Dv360));
+    assert_eq!(entry.task_type, Some(TaskType::Trafficking));
     assert_eq!(entry.sync_status, SyncStatus::Queued);
 }
 
@@ -559,7 +561,7 @@ fn notes_stay_independent_of_platform() {
     let SaveOutcome::Saved(entries) = tracker.save_tasks(&[input], false).unwrap() else {
         panic!("saved");
     };
-    assert_eq!(entries[0].platform.as_str(), "Facebook");
+    assert_eq!(entries[0].platform.unwrap().as_str(), "Facebook");
     assert_eq!(entries[0].notes.as_deref(), Some("Meta"));
 }
 
@@ -697,4 +699,66 @@ fn history_total_counts_only_the_selected_work_day() {
     assert_eq!(day.entries.len(), 2);
     assert_eq!(day.total_minutes, 70);
     assert_eq!(tracker.history_day(tuesday).unwrap().total_minutes, 15);
+}
+
+#[test]
+fn an_eod_summary_saves_without_platform_minutes_or_task_type() {
+    let tracker = open_tracker();
+    let mut summary = task("Wrapped the QA notes", "");
+    summary.platform.clear();
+    summary.task_type.clear();
+    summary.eod_only = true;
+    let SaveOutcome::Saved(entries) = tracker.save_tasks(&[summary], false).unwrap() else {
+        panic!("eod summary should save");
+    };
+    assert!(entries[0].eod_only);
+    assert_eq!(entries[0].minutes, 0);
+    assert_eq!(entries[0].platform, None);
+    assert_eq!(entries[0].task_type, None);
+    assert_eq!(
+        tracker.day_summary(clock_at(12, 0).today).unwrap().total_minutes,
+        0
+    );
+
+    let SaveOutcome::Saved(timed) = tracker.save_tasks(&[task("Campaign_A", "30")], false).unwrap()
+    else {
+        panic!("timed task should save");
+    };
+    assert_eq!(
+        tracker.day_summary(clock_at(12, 0).today).unwrap().total_minutes,
+        30
+    );
+    let mut turned = edit("Campaign_A", "", "", "");
+    turned.eod_only = true;
+    let EditOutcome::Saved(entry) = tracker
+        .edit_entry(&timed[0].entry_id, &turned, false)
+        .unwrap()
+    else {
+        panic!("switching to eod should save");
+    };
+    assert!(entry.eod_only);
+    assert_eq!(entry.minutes, 0);
+    assert_eq!(
+        tracker.day_summary(clock_at(12, 0).today).unwrap().total_minutes,
+        0
+    );
+
+    let mut back = edit("Campaign_A", "", "", "");
+    assert!(matches!(
+        tracker.edit_entry(&entry.entry_id, &back, false),
+        Err(Error::Validation(_))
+    ));
+    back.platform = "Facebook".to_string();
+    back.minutes = "20".to_string();
+    back.task_type = "QA".to_string();
+    let EditOutcome::Saved(restored) = tracker.edit_entry(&entry.entry_id, &back, false).unwrap()
+    else {
+        panic!("a timed task still needs platform, minutes, and task type");
+    };
+    assert!(!restored.eod_only);
+    assert_eq!(restored.minutes, 20);
+    assert_eq!(
+        tracker.day_summary(clock_at(12, 0).today).unwrap().total_minutes,
+        20
+    );
 }

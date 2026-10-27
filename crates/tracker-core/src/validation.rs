@@ -44,6 +44,7 @@ pub struct TaskInput {
     pub minutes: String,
     pub task_type: String,
     pub notes: String,
+    pub eod_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,25 +55,28 @@ pub struct EditInput {
     pub task_type: String,
     pub notes: String,
     pub work_date: String,
+    pub eod_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ValidTask {
     pub(crate) subject_line: String,
-    pub(crate) platform: Platform,
+    pub(crate) platform: Option<Platform>,
     pub(crate) minutes: u32,
-    pub(crate) task_type: TaskType,
+    pub(crate) task_type: Option<TaskType>,
     pub(crate) notes: Option<String>,
+    pub(crate) eod_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ValidEdit {
     pub(crate) subject_line: String,
-    pub(crate) platform: Platform,
+    pub(crate) platform: Option<Platform>,
     pub(crate) minutes: u32,
-    pub(crate) task_type: TaskType,
+    pub(crate) task_type: Option<TaskType>,
     pub(crate) notes: Option<String>,
     pub(crate) work_date: NaiveDate,
+    pub(crate) eod_only: bool,
 }
 
 pub(crate) fn validate_task(input: &TaskInput) -> Result<ValidTask, ValidationFailure> {
@@ -81,6 +85,7 @@ pub(crate) fn validate_task(input: &TaskInput) -> Result<ValidTask, ValidationFa
         &input.platform,
         &input.minutes,
         &input.task_type,
+        input.eod_only,
     );
     if !parsed.errors.is_empty() {
         return Err(ValidationFailure {
@@ -89,10 +94,11 @@ pub(crate) fn validate_task(input: &TaskInput) -> Result<ValidTask, ValidationFa
     }
     Ok(ValidTask {
         subject_line: parsed.subject_line.expect("subject checked"),
-        platform: parsed.platform.expect("platform checked"),
-        minutes: parsed.minutes.expect("minutes checked"),
-        task_type: parsed.task_type.expect("task type checked"),
+        platform: parsed.platform,
+        minutes: parsed.minutes.unwrap_or(0),
+        task_type: parsed.task_type,
         notes: blank_to_none(input.notes.trim()),
+        eod_only: input.eod_only,
     })
 }
 
@@ -102,6 +108,7 @@ pub(crate) fn validate_edit(input: &EditInput) -> Result<ValidEdit, ValidationFa
         &input.platform,
         &input.minutes,
         &input.task_type,
+        input.eod_only,
     );
     let work_date = NaiveDate::parse_from_str(input.work_date.trim(), "%m-%d-%Y").ok();
     if work_date.is_none() {
@@ -116,11 +123,12 @@ pub(crate) fn validate_edit(input: &EditInput) -> Result<ValidEdit, ValidationFa
     }
     Ok(ValidEdit {
         subject_line: parsed.subject_line.expect("subject checked"),
-        platform: parsed.platform.expect("platform checked"),
-        minutes: parsed.minutes.expect("minutes checked"),
-        task_type: parsed.task_type.expect("task type checked"),
+        platform: parsed.platform,
+        minutes: parsed.minutes.unwrap_or(0),
+        task_type: parsed.task_type,
         notes: blank_to_none(input.notes.trim()),
         work_date: work_date.expect("date checked"),
+        eod_only: input.eod_only,
     })
 }
 
@@ -137,6 +145,7 @@ fn validate_core(
     platform: &str,
     minutes: &str,
     task_type: &str,
+    eod_only: bool,
 ) -> ParsedFields {
     let mut errors = Vec::new();
     let subject = {
@@ -150,23 +159,29 @@ fn validate_core(
     };
     let platform = match Platform::parse(platform.trim()) {
         Some(value) => Some(value),
+        None if eod_only && platform.trim().is_empty() => None,
         None => {
             errors.push(field_error(Field::Platform, "Choose a platform."));
             None
         }
     };
-    let minutes = match parse_minutes(minutes) {
-        Some(value) => Some(value),
-        None => {
-            errors.push(field_error(
-                Field::Minutes,
-                "Enter minutes as a whole number greater than zero.",
-            ));
-            None
+    let minutes = if eod_only && minutes.trim().is_empty() {
+        None
+    } else {
+        match parse_minutes(minutes) {
+            Some(value) => Some(value),
+            None => {
+                errors.push(field_error(
+                    Field::Minutes,
+                    "Enter minutes as a whole number greater than zero.",
+                ));
+                None
+            }
         }
     };
     let task_type = match TaskType::parse(task_type.trim()) {
         Some(value) => Some(value),
+        None if eod_only && task_type.trim().is_empty() => None,
         None => {
             errors.push(field_error(Field::TaskType, "Choose a task type."));
             None
@@ -221,6 +236,7 @@ mod tests {
             minutes: minutes.to_string(),
             task_type: "QA".to_string(),
             notes: "  ".to_string(),
+            eod_only: false,
         }
     }
 
@@ -230,8 +246,8 @@ mod tests {
         assert_eq!(task.subject_line, "Campaign_A");
         assert_eq!(task.minutes, 15);
         assert_eq!(task.notes, None);
-        assert_eq!(task.platform, Platform::Dv360);
-        assert_eq!(task.task_type, TaskType::Qa);
+        assert_eq!(task.platform, Some(Platform::Dv360));
+        assert_eq!(task.task_type, Some(TaskType::Qa));
     }
 
     #[test]
@@ -248,7 +264,7 @@ mod tests {
         task.notes = "Meta".to_string();
         let valid = validate_task(&task).expect("valid");
         assert_eq!(valid.notes.as_deref(), Some("Meta"));
-        assert_eq!(valid.platform.as_str(), "DV360");
+        assert_eq!(valid.platform.unwrap().as_str(), "DV360");
     }
 
     #[test]
@@ -259,6 +275,7 @@ mod tests {
             minutes: "0".to_string(),
             task_type: "".to_string(),
             notes: String::new(),
+            eod_only: false,
         };
         let error = validate_task(&task).expect_err("invalid");
         let fields: Vec<_> = error.errors.iter().map(|item| item.field).collect();
@@ -271,5 +288,28 @@ mod tests {
                 Field::TaskType
             ]
         );
+    }
+
+    #[test]
+    fn an_eod_summary_needs_only_a_subject_line() {
+        let task = TaskInput {
+            subject_line: " Wrapped the QA notes ".to_string(),
+            platform: String::new(),
+            minutes: String::new(),
+            task_type: String::new(),
+            notes: "Sent the recap".to_string(),
+            eod_only: true,
+        };
+        let valid = validate_task(&task).expect("eod summary");
+        assert_eq!(valid.subject_line, "Wrapped the QA notes");
+        assert_eq!(valid.platform, None);
+        assert_eq!(valid.minutes, 0);
+        assert_eq!(valid.task_type, None);
+        assert_eq!(valid.notes.as_deref(), Some("Sent the recap"));
+
+        let mut blank = task.clone();
+        blank.subject_line.clear();
+        let error = validate_task(&blank).expect_err("subject still required");
+        assert_eq!(error.errors[0].field, Field::SubjectLine);
     }
 }

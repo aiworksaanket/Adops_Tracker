@@ -4,9 +4,10 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tracker_core::{
-    find_associate_tab, format_sheet_date, match_dropdown_option, month_abbrev, previous_month,
-    Clock, DailyLimitOutcome, EditInput, Error, Field, GoogleSheet, LimitBand, Removal,
-    RowTemplate, SaveOutcome, SheetPort, SyncStatus, SystemClock, TaskInput, DAILY_TARGET_MINUTES,
+    find_associate_tab, format_sheet_date, match_dropdown_option, month_abbrev, prepare_sync,
+    previous_month, Clock, DailyLimitOutcome, EditInput, Error, Field, GoogleSheet, LimitBand,
+    Removal, RowTemplate, SaveOutcome, SheetPort, SyncStatus, SystemClock, TaskInput,
+    DAILY_TARGET_MINUTES,
     DAILY_WARNING_MINUTES, TEST_SPREADSHEET_ID,
 };
 use zeroize::Zeroize;
@@ -20,6 +21,7 @@ pub struct TaskPayload {
     minutes: String,
     task_type: String,
     notes: String,
+    eod_only: bool,
 }
 
 #[derive(Serialize)]
@@ -28,6 +30,7 @@ pub struct EntryDto {
     subject_line: String,
     minutes: u32,
     sync_status: String,
+    eod_only: bool,
 }
 
 #[derive(Serialize)]
@@ -101,11 +104,21 @@ pub fn session(state: State<'_, AppState>) -> SessionDto {
             subject_line: entry.subject_line,
             minutes: entry.minutes,
             sync_status: entry.sync_status.as_str().to_string(),
+            eod_only: entry.eod_only,
         })
         .collect();
     let (email, sheet_link, key_saved) = connection_snapshot(&state);
     let choices = template_for_session(&state);
-    let notice = tracker.database().sync_notice().ok().flatten().or_else(|| {
+    let _ = prepare_sync(tracker.database());
+    let queued = tracker.database().queued_count().unwrap_or(0);
+    let failed = tracker.database().needs_review_count().unwrap_or(0);
+    let stored = tracker.database().sync_notice().ok().flatten();
+    let notice = if queued == 0 && failed == 0 {
+        stored.filter(|text| !text.contains("Entry ID"))
+    } else {
+        stored
+    }
+    .or_else(|| {
         if !key_saved {
             Some("Sync has not started. Paste the service account key in Settings.".into())
         } else if email.is_none() || sheet_link.is_none() {
@@ -158,6 +171,7 @@ pub fn save_tasks(
             minutes: task.minutes,
             task_type: task.task_type,
             notes: task.notes,
+            eod_only: task.eod_only,
         })
         .collect();
     match tracker.save_tasks(&inputs, acknowledge_daily_warning) {
@@ -493,6 +507,7 @@ pub struct HistoryEntryDto {
     work_date: String,
     sync_status: String,
     pending_delete: bool,
+    eod_only: bool,
 }
 
 #[derive(Serialize)]
@@ -522,14 +537,18 @@ pub fn history(state: State<'_, AppState>, work_date: Option<String>) -> Result<
             .map(|entry| HistoryEntryDto {
                 entry_id: entry.entry_id,
                 subject_line: entry.subject_line,
-                platform: entry.platform.as_str().to_string(),
-                task_type: entry.task_type.as_str().to_string(),
+                platform: entry.platform.map(|value| value.as_str().to_string()).unwrap_or_default(),
+                task_type: entry
+                    .task_type
+                    .map(|value| value.as_str().to_string())
+                    .unwrap_or_default(),
                 minutes: entry.minutes,
                 notes: entry.notes.unwrap_or_default(),
                 work_date: format_sheet_date(entry.work_date),
                 sync_status: entry.sync_status.as_str().to_string(),
-                pending_delete: entry.pending_delete,
-            })
+                        pending_delete: entry.pending_delete,
+                        eod_only: entry.eod_only,
+                    })
             .collect(),
     })
 }
@@ -543,6 +562,7 @@ pub struct EditPayload {
     task_type: String,
     notes: String,
     work_date: String,
+    eod_only: bool,
     acknowledge_daily_warning: bool,
 }
 
@@ -555,6 +575,7 @@ pub fn save_edit(state: State<'_, AppState>, edit: EditPayload) -> SaveResponse 
         task_type: edit.task_type,
         notes: edit.notes,
         work_date: edit.work_date,
+        eod_only: edit.eod_only,
     };
     match state
         .tracker

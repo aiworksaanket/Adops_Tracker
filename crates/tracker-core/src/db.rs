@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS entries (
     status TEXT NOT NULL,
     associate TEXT NOT NULL,
     platform TEXT NOT NULL,
-    minutes INTEGER NOT NULL CHECK (minutes > 0),
+    minutes INTEGER NOT NULL CHECK (minutes >= 0 AND (eod_only = 1 OR minutes > 0)),
     task_type TEXT NOT NULL,
     notes TEXT,
     sheet_row_number INTEGER,
@@ -46,7 +46,8 @@ CREATE TABLE IF NOT EXISTS entries (
     pre_edit_platform TEXT,
     pre_edit_task_type TEXT,
     pre_edit_minutes INTEGER,
-    pending_delete INTEGER NOT NULL DEFAULT 0 CHECK (pending_delete IN (0, 1))
+    pending_delete INTEGER NOT NULL DEFAULT 0 CHECK (pending_delete IN (0, 1)),
+    eod_only INTEGER NOT NULL DEFAULT 0 CHECK (eod_only IN (0, 1))
 );
 
 CREATE INDEX IF NOT EXISTS idx_entries_day ON entries (associate, work_date, save_order);
@@ -58,7 +59,7 @@ const ENTRY_COLUMNS: &str = "
     platform, minutes, task_type, notes, sheet_row_number, sync_status,
     next_retry_at, retry_count, has_pending_edit,
     pre_edit_subject_line, pre_edit_platform, pre_edit_task_type, pre_edit_minutes,
-    pending_delete
+    pending_delete, eod_only
 ";
 
 const SETTING_ASSOCIATE: &str = "associate_name";
@@ -102,6 +103,7 @@ struct EntryRow {
     pre_edit_task_type: Option<String>,
     pre_edit_minutes: Option<i64>,
     pending_delete: i64,
+    eod_only: i64,
 }
 
 impl Database {
@@ -219,7 +221,16 @@ impl Database {
         }
         self.with_tx(|tx| {
             let current = sum_minutes(tx, associate, work_date)?;
-            let new_minutes: i64 = tasks.iter().map(|task| i64::from(task.minutes)).sum();
+            let new_minutes: i64 = tasks
+                .iter()
+                .map(|task| {
+                    if task.eod_only {
+                        0
+                    } else {
+                        i64::from(task.minutes)
+                    }
+                })
+                .sum();
             let projected = current + new_minutes;
             let limit = evaluate_daily_limit(current, new_minutes, projected);
             match limit.permission {
@@ -252,14 +263,24 @@ impl Database {
                 return Err(Error::EntryNotPending);
             }
             let same_day = edit.work_date == entry.work_date;
-            if !same_day || edit.minutes != entry.minutes {
+            let counted = if entry.eod_only {
+                0
+            } else {
+                i64::from(entry.minutes)
+            };
+            let next = if edit.eod_only {
+                0
+            } else {
+                i64::from(edit.minutes)
+            };
+            if !same_day || counted != next {
                 let current = sum_minutes(tx, &entry.associate, edit.work_date)?;
                 let projected = if same_day {
-                    current - i64::from(entry.minutes) + i64::from(edit.minutes)
+                    current - counted + next
                 } else {
-                    current + i64::from(edit.minutes)
+                    current + next
                 };
-                let limit = evaluate_daily_limit(current, i64::from(edit.minutes), projected);
+                let limit = evaluate_daily_limit(current, next, projected);
                 match limit.permission {
                     crate::daily_limit::SavePermission::Block => {
                         return Ok(EditOutcome::Blocked(limit));
@@ -401,6 +422,7 @@ impl Database {
                 "SELECT {ENTRY_COLUMNS} FROM entries
                  WHERE sync_status = 'queued'
                    AND (next_retry_at IS NULL OR next_retry_at <= ?1)
+                   AND (eod_only = 0 OR pending_delete = 1)
                  ORDER BY save_order ASC"
             );
             let mut statement = conn.prepare(&sql)?;
@@ -456,6 +478,107 @@ impl Database {
                 params![to, from],
             )?;
             Ok(local_only + queued_edits)
+        })
+    }
+
+    pub fn needs_review_count(&self) -> Result<i64, Error> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM entries WHERE sync_status = 'needs_review'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(Error::from)
+        })
+    }
+
+    /// Drop a sheet job for an EOD-only row. A sheet delete that is already queued stays.
+    pub fn park_eod_only_jobs(&self) -> Result<bool, Error> {
+        self.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE entries SET
+                    sync_status = 'synced',
+                    next_retry_at = NULL,
+                    retry_count = 0,
+                    has_pending_edit = 0,
+                    pre_edit_subject_line = NULL,
+                    pre_edit_platform = NULL,
+                    pre_edit_task_type = NULL,
+                    pre_edit_minutes = NULL
+                 WHERE eod_only = 1 AND pending_delete = 0 AND sync_status != 'synced'",
+                [],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    #[cfg(test)]
+    pub fn mark_queued_for_test(&self, entry_id: &str) -> Result<(), Error> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE entries SET sync_status = 'queued', next_retry_at = NULL WHERE entry_id = ?1",
+                params![entry_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// An EOD-only row is finished locally. It has no sheet row and no queue job.
+    pub fn settle_local(&self, entry_id: &str) -> Result<(), Error> {
+        self.with_tx(|tx| {
+            let changed = tx.execute(
+                "UPDATE entries SET
+                    sync_status = 'synced',
+                    sheet_row_number = NULL,
+                    pending_delete = 0,
+                    next_retry_at = NULL,
+                    retry_count = 0,
+                    has_pending_edit = 0,
+                    pre_edit_subject_line = NULL,
+                    pre_edit_platform = NULL,
+                    pre_edit_task_type = NULL,
+                    pre_edit_minutes = NULL,
+                    eod_only = 1
+                 WHERE entry_id = ?1",
+                params![entry_id],
+            )?;
+            if changed == 0 {
+                return Err(Error::EntryNotFound);
+            }
+            Ok(())
+        })
+    }
+
+    /// A delete already recorded that the Entry ID is gone. Finish it without another sheet call.
+    pub fn finish_missing_delete(&self, subject: &str) -> Result<bool, Error> {
+        self.with_tx(|tx| {
+            let kept = tx.execute(
+                "UPDATE entries SET
+                    sync_status = 'synced',
+                    sheet_row_number = NULL,
+                    pending_delete = 0,
+                    next_retry_at = NULL,
+                    retry_count = 0,
+                    has_pending_edit = 0,
+                    pre_edit_subject_line = NULL,
+                    pre_edit_platform = NULL,
+                    pre_edit_task_type = NULL,
+                    pre_edit_minutes = NULL
+                 WHERE eod_only = 1
+                   AND pending_delete = 1
+                   AND sync_status = 'needs_review'
+                   AND subject_line = ?1",
+                params![subject],
+            )?;
+            let removed = tx.execute(
+                "DELETE FROM entries
+                 WHERE eod_only = 0
+                   AND pending_delete = 1
+                   AND sync_status = 'needs_review'
+                   AND subject_line = ?1",
+                params![subject],
+            )?;
+            Ok(kept + removed > 0)
         })
     }
 
@@ -603,6 +726,34 @@ impl Database {
     }
 }
 
+fn optional_platform(value: &str, eod_only: bool) -> Result<Option<Platform>, Error> {
+    if value.trim().is_empty() {
+        if eod_only {
+            Ok(None)
+        } else {
+            Err(Error::CorruptDatabase)
+        }
+    } else {
+        Platform::parse(value)
+            .map(Some)
+            .ok_or(Error::CorruptDatabase)
+    }
+}
+
+fn optional_task_type(value: &str, eod_only: bool) -> Result<Option<TaskType>, Error> {
+    if value.trim().is_empty() {
+        if eod_only {
+            Ok(None)
+        } else {
+            Err(Error::CorruptDatabase)
+        }
+    } else {
+        TaskType::parse(value)
+            .map(Some)
+            .ok_or(Error::CorruptDatabase)
+    }
+}
+
 fn write_setting(conn: &Connection, key: &str, value: &str) -> Result<(), Error> {
     conn.execute(
         "INSERT INTO settings (key, value) VALUES (?1, ?2)
@@ -616,26 +767,92 @@ fn migrate(conn: &Connection) -> Result<(), Error> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version == 0 {
         conn.execute_batch(SCHEMA)?;
-        conn.pragma_update(None, "user_version", 2)?;
+        conn.pragma_update(None, "user_version", 4)?;
         Ok(())
     } else if version == 1 {
         conn.execute(
             "ALTER TABLE entries ADD COLUMN pending_delete INTEGER NOT NULL DEFAULT 0 CHECK (pending_delete IN (0, 1))",
             [],
         )?;
-        conn.pragma_update(None, "user_version", 2)?;
+        add_eod_only(conn)?;
+        allow_blank_eod_details(conn)?;
         Ok(())
     } else if version == 2 {
+        add_eod_only(conn)?;
+        allow_blank_eod_details(conn)?;
+        Ok(())
+    } else if version == 3 {
+        allow_blank_eod_details(conn)?;
+        Ok(())
+    } else if version == 4 {
         Ok(())
     } else {
         Err(Error::UnsupportedDatabaseVersion(version))
     }
 }
 
+fn allow_blank_eod_details(conn: &Connection) -> Result<(), Error> {
+    conn.execute_batch(
+        "CREATE TABLE entries_v4 (
+            entry_id TEXT PRIMARY KEY NOT NULL,
+            save_order INTEGER NOT NULL UNIQUE,
+            saved_at TEXT NOT NULL,
+            work_date TEXT NOT NULL,
+            subject_line TEXT NOT NULL,
+            status TEXT NOT NULL,
+            associate TEXT NOT NULL,
+            platform TEXT NOT NULL,
+            minutes INTEGER NOT NULL CHECK (minutes >= 0 AND (eod_only = 1 OR minutes > 0)),
+            task_type TEXT NOT NULL,
+            notes TEXT,
+            sheet_row_number INTEGER,
+            sync_status TEXT NOT NULL CHECK (sync_status IN ('queued', 'synced', 'needs_review')),
+            next_retry_at TEXT,
+            retry_count INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
+            has_pending_edit INTEGER NOT NULL DEFAULT 0 CHECK (has_pending_edit IN (0, 1)),
+            pre_edit_subject_line TEXT,
+            pre_edit_platform TEXT,
+            pre_edit_task_type TEXT,
+            pre_edit_minutes INTEGER,
+            pending_delete INTEGER NOT NULL DEFAULT 0 CHECK (pending_delete IN (0, 1)),
+            eod_only INTEGER NOT NULL DEFAULT 0 CHECK (eod_only IN (0, 1))
+        );
+        INSERT INTO entries_v4 (
+            entry_id, save_order, saved_at, work_date, subject_line, status, associate,
+            platform, minutes, task_type, notes, sheet_row_number, sync_status,
+            next_retry_at, retry_count, has_pending_edit,
+            pre_edit_subject_line, pre_edit_platform, pre_edit_task_type, pre_edit_minutes,
+            pending_delete, eod_only
+        )
+        SELECT
+            entry_id, save_order, saved_at, work_date, subject_line, status, associate,
+            platform, minutes, task_type, notes, sheet_row_number, sync_status,
+            next_retry_at, retry_count, has_pending_edit,
+            pre_edit_subject_line, pre_edit_platform, pre_edit_task_type, pre_edit_minutes,
+            pending_delete, eod_only
+        FROM entries;
+        DROP TABLE entries;
+        ALTER TABLE entries_v4 RENAME TO entries;
+        CREATE INDEX IF NOT EXISTS idx_entries_day ON entries (associate, work_date, save_order);
+        CREATE INDEX IF NOT EXISTS idx_entries_sync ON entries (sync_status, save_order);",
+    )?;
+    conn.pragma_update(None, "user_version", 4)?;
+    Ok(())
+}
+
+fn add_eod_only(conn: &Connection) -> Result<(), Error> {
+    conn.execute(
+        "ALTER TABLE entries ADD COLUMN eod_only INTEGER NOT NULL DEFAULT 0 CHECK (eod_only IN (0, 1))",
+        [],
+    )?;
+    conn.pragma_update(None, "user_version", 3)?;
+    Ok(())
+}
+
 fn sum_minutes(conn: &Connection, associate: &str, work_date: NaiveDate) -> Result<i64, Error> {
     let total = conn.query_row(
         &format!(
-            "SELECT COALESCE(SUM(minutes), 0) FROM entries WHERE {ASSOCIATE_MATCH} AND work_date = ?2"
+            "SELECT COALESCE(SUM(minutes), 0) FROM entries WHERE {ASSOCIATE_MATCH} AND work_date = ?2 AND eod_only = 0"
         ),
         params![associate, work_date.to_string()],
         |row| row.get(0),
@@ -665,12 +882,14 @@ fn insert_entry(
             entry_id, save_order, saved_at, work_date, subject_line, status, associate,
             platform, minutes, task_type, notes, sheet_row_number, sync_status,
             next_retry_at, retry_count, has_pending_edit,
-            pre_edit_subject_line, pre_edit_platform, pre_edit_task_type, pre_edit_minutes
+            pre_edit_subject_line, pre_edit_platform, pre_edit_task_type, pre_edit_minutes,
+            eod_only
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-            ?8, ?9, ?10, ?11, NULL, 'queued',
+            ?8, ?9, ?10, ?11, NULL, ?12,
             NULL, 0, 0,
-            NULL, NULL, NULL, NULL
+            NULL, NULL, NULL, NULL,
+            ?13
          )",
         params![
             entry_id,
@@ -680,16 +899,114 @@ fn insert_entry(
             task.subject_line,
             COMPLETED_STATUS,
             associate,
-            task.platform.as_str(),
+            platform_name(task.platform),
             task.minutes,
-            task.task_type.as_str(),
+            task_type_name(task.task_type),
             task.notes,
+            if task.eod_only { "synced" } else { "queued" },
+            i64::from(task.eod_only),
         ],
     )?;
     load_entry(conn, &entry_id)?.ok_or(Error::CorruptDatabase)
 }
 
 fn write_edit(conn: &Connection, entry: &Entry, edit: &ValidEdit) -> Result<(), Error> {
+    let staying_local = edit.eod_only && (entry.eod_only || entry.sheet_row_number.is_none());
+    if staying_local {
+        conn.execute(
+            "UPDATE entries SET
+                subject_line = ?1,
+                platform = ?2,
+                minutes = ?3,
+                task_type = ?4,
+                notes = ?5,
+                work_date = ?6,
+                eod_only = 1,
+                pending_delete = 0,
+                sheet_row_number = NULL,
+                sync_status = 'synced',
+                next_retry_at = NULL,
+                has_pending_edit = 0,
+                pre_edit_subject_line = NULL,
+                pre_edit_platform = NULL,
+                pre_edit_task_type = NULL,
+                pre_edit_minutes = NULL
+             WHERE entry_id = ?7",
+            params![
+                edit.subject_line,
+                platform_name(edit.platform),
+                edit.minutes,
+                task_type_name(edit.task_type),
+                edit.notes,
+                edit.work_date.to_string(),
+                entry.entry_id,
+            ],
+        )?;
+        return Ok(());
+    }
+    if edit.eod_only {
+        conn.execute(
+            "UPDATE entries SET
+                subject_line = ?1,
+                platform = ?2,
+                minutes = ?3,
+                task_type = ?4,
+                notes = ?5,
+                work_date = ?6,
+                eod_only = 1,
+                pending_delete = 1,
+                sync_status = 'queued',
+                next_retry_at = NULL,
+                has_pending_edit = 0,
+                pre_edit_subject_line = NULL,
+                pre_edit_platform = NULL,
+                pre_edit_task_type = NULL,
+                pre_edit_minutes = NULL
+             WHERE entry_id = ?7",
+            params![
+                edit.subject_line,
+                platform_name(edit.platform),
+                edit.minutes,
+                task_type_name(edit.task_type),
+                edit.notes,
+                edit.work_date.to_string(),
+                entry.entry_id,
+            ],
+        )?;
+        return Ok(());
+    }
+    if entry.eod_only {
+        conn.execute(
+            "UPDATE entries SET
+                subject_line = ?1,
+                platform = ?2,
+                minutes = ?3,
+                task_type = ?4,
+                notes = ?5,
+                work_date = ?6,
+                eod_only = 0,
+                pending_delete = 0,
+                sheet_row_number = NULL,
+                sync_status = 'queued',
+                next_retry_at = NULL,
+                has_pending_edit = 0,
+                pre_edit_subject_line = NULL,
+                pre_edit_platform = NULL,
+                pre_edit_task_type = NULL,
+                pre_edit_minutes = NULL
+             WHERE entry_id = ?7",
+            params![
+                edit.subject_line,
+                platform_name(edit.platform),
+                edit.minutes,
+                task_type_name(edit.task_type),
+                edit.notes,
+                edit.work_date.to_string(),
+                entry.entry_id,
+            ],
+        )?;
+        return Ok(());
+    }
     if entry.sheet_row_number.is_none() {
         conn.execute(
             "UPDATE entries SET
@@ -709,9 +1026,9 @@ fn write_edit(conn: &Connection, entry: &Entry, edit: &ValidEdit) -> Result<(), 
              WHERE entry_id = ?7",
             params![
                 edit.subject_line,
-                edit.platform.as_str(),
+                platform_name(edit.platform),
                 edit.minutes,
-                edit.task_type.as_str(),
+                task_type_name(edit.task_type),
                 edit.notes,
                 edit.work_date.to_string(),
                 entry.entry_id,
@@ -736,9 +1053,9 @@ fn write_edit(conn: &Connection, entry: &Entry, edit: &ValidEdit) -> Result<(), 
              WHERE entry_id = ?7",
             params![
                 edit.subject_line,
-                edit.platform.as_str(),
+                platform_name(edit.platform),
                 edit.minutes,
-                edit.task_type.as_str(),
+                task_type_name(edit.task_type),
                 edit.notes,
                 edit.work_date.to_string(),
                 entry.entry_id,
@@ -766,9 +1083,9 @@ fn write_edit(conn: &Connection, entry: &Entry, edit: &ValidEdit) -> Result<(), 
          WHERE entry_id = ?7",
         params![
             edit.subject_line,
-            edit.platform.as_str(),
+            platform_name(edit.platform),
             edit.minutes,
-            edit.task_type.as_str(),
+            task_type_name(edit.task_type),
             edit.notes,
             edit.work_date.to_string(),
             entry.entry_id,
@@ -808,14 +1125,24 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EntryRow> {
         pre_edit_task_type: row.get(18)?,
         pre_edit_minutes: row.get(19)?,
         pending_delete: row.get(20)?,
+        eod_only: row.get(21)?,
     })
 }
 
+fn platform_name(value: Option<Platform>) -> &'static str {
+    value.map(Platform::as_str).unwrap_or("")
+}
+
+fn task_type_name(value: Option<TaskType>) -> &'static str {
+    value.map(TaskType::as_str).unwrap_or("")
+}
+
 fn entry_from_row(row: EntryRow) -> Result<Entry, Error> {
-    let platform = Platform::parse(&row.platform).ok_or(Error::CorruptDatabase)?;
-    let task_type = TaskType::parse(&row.task_type).ok_or(Error::CorruptDatabase)?;
+    let eod_only = row.eod_only == 1;
+    let platform = optional_platform(&row.platform, eod_only)?;
+    let task_type = optional_task_type(&row.task_type, eod_only)?;
     let sync_status = SyncStatus::parse(&row.sync_status).ok_or(Error::CorruptDatabase)?;
-    if row.status != COMPLETED_STATUS || row.minutes <= 0 {
+    if row.status != COMPLETED_STATUS || row.minutes < 0 || (row.minutes == 0 && !eod_only) {
         return Err(Error::CorruptDatabase);
     }
     let minutes = u32::try_from(row.minutes).map_err(|_| Error::CorruptDatabase)?;
@@ -883,6 +1210,7 @@ fn entry_from_row(row: EntryRow) -> Result<Entry, Error> {
         retry_count,
         pre_edit,
         pending_delete: row.pending_delete == 1,
+        eod_only: row.eod_only == 1,
     })
 }
 

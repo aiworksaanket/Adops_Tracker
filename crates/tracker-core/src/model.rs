@@ -147,9 +147,9 @@ pub struct Entry {
     pub subject_line: String,
     pub status: String,
     pub associate: String,
-    pub platform: Platform,
+    pub platform: Option<Platform>,
     pub minutes: u32,
-    pub task_type: TaskType,
+    pub task_type: Option<TaskType>,
     pub notes: Option<String>,
     pub sheet_row_number: Option<i64>,
     pub sync_status: SyncStatus,
@@ -157,6 +157,8 @@ pub struct Entry {
     pub retry_count: u32,
     pub pre_edit: Option<PreEdit>,
     pub pending_delete: bool,
+    /// Kept for the end-of-day email. It is not a Google Sheet row.
+    pub eod_only: bool,
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 
 use crate::db::{Database, PendingWrite};
 use crate::error::Error;
-use crate::model::{Entry, PreEdit, COMPLETED_STATUS};
+use crate::model::{Entry, Platform, PreEdit, TaskType, COMPLETED_STATUS};
 use crate::sheet::{
     associate_label, find_associate_tab, format_sheet_date, insert_index, is_associate_month_tab,
     match_dropdown_option, new_month_tab_name, previous_month, sheets_date_serial, RowTemplate,
@@ -65,6 +65,10 @@ pub enum SyncOutcome {
     Deleted {
         entry_id: String,
     },
+    /// The sheet row is gone and the task stays in the local database.
+    KeptLocal {
+        entry_id: String,
+    },
 }
 
 impl SyncOutcome {
@@ -77,7 +81,9 @@ impl SyncOutcome {
             SyncOutcome::Failed { message, .. } | SyncOutcome::Detached { message, .. } => {
                 Some(message.clone())
             }
-            SyncOutcome::Synced { .. } | SyncOutcome::Deleted { .. } => None,
+            SyncOutcome::Synced { .. }
+            | SyncOutcome::Deleted { .. }
+            | SyncOutcome::KeptLocal { .. } => None,
         }
     }
 }
@@ -88,6 +94,7 @@ pub fn flush_pending(
     sheet: &mut impl SheetPort,
     now: DateTime<Utc>,
 ) -> Result<Vec<SyncOutcome>, Error> {
+    let _ = prepare_sync(db)?;
     let pending = db.pending_writes(now)?;
     let mut outcomes = Vec::new();
     for item in pending {
@@ -115,12 +122,15 @@ pub fn flush_pending(
         }
     }
     let warning = outcomes.iter().filter_map(SyncOutcome::notice).next_back();
-    if warning.is_none()
-        && outcomes
-            .iter()
-            .any(|item| matches!(item, SyncOutcome::Synced { .. }))
-        && db.queued_count()? == 0
-    {
+    let finished = outcomes.iter().any(|item| {
+        matches!(
+            item,
+            SyncOutcome::Synced { .. }
+                | SyncOutcome::Deleted { .. }
+                | SyncOutcome::KeptLocal { .. }
+        )
+    });
+    if warning.is_none() && finished && db.queued_count()? == 0 && db.needs_review_count()? == 0 {
         db.set_sync_notice(None)?;
     } else if let Some(warning) = warning {
         db.set_sync_notice(Some(&warning))?;
@@ -156,7 +166,24 @@ fn apply(db: &Database, outcome: &SyncOutcome, now: DateTime<Utc>) -> Result<(),
             db.record_sync_failure(entry_id, now)
         }
         SyncOutcome::Deleted { entry_id } => db.delete_entry_row(entry_id),
+        SyncOutcome::KeptLocal { entry_id } => db.settle_local(entry_id),
     }
+}
+
+const MISSING_DELETE_SUFFIX: &str = " The Entry ID was not on the sheet, so it was not deleted.";
+
+/// Drop EOD-only sheet jobs, and finish a delete that already recorded a missing Entry ID.
+pub fn prepare_sync(db: &Database) -> Result<bool, Error> {
+    let parked = db.park_eod_only_jobs()?;
+    let Some(notice) = db.sync_notice()? else {
+        return Ok(parked);
+    };
+    let Some(subject) = notice.strip_suffix(MISSING_DELETE_SUFFIX) else {
+        return Ok(parked);
+    };
+    let settled = db.finish_missing_delete(subject)?;
+    db.set_sync_notice(None)?;
+    Ok(parked || settled)
 }
 
 struct Hit {
@@ -165,6 +192,11 @@ struct Hit {
 }
 
 fn sync_entry(sheet: &mut impl SheetPort, entry: &Entry) -> Result<SyncOutcome, Error> {
+    if entry.eod_only && !entry.pending_delete {
+        return Ok(SyncOutcome::KeptLocal {
+            entry_id: entry.entry_id.clone(),
+        });
+    }
     if entry.pending_delete {
         return delete_from_sheet(sheet, entry);
     }
@@ -258,29 +290,28 @@ fn delete_from_sheet(sheet: &mut impl SheetPort, entry: &Entry) -> Result<SyncOu
         ));
     }
     let Some(hit) = hits.into_iter().next() else {
-        return Ok(review(
-            entry,
-            "The Entry ID was not on the sheet, so it was not deleted.",
-        ));
+        return Ok(finished_delete(entry));
     };
     let grid = sheet.read_grid(&hit.title)?;
-    let Some(row) = grid.get(usize::try_from(hit.sheet_row - 1).unwrap_or(usize::MAX)) else {
-        return Ok(review(
-            entry,
-            "The Entry ID was not on the sheet, so it was not deleted.",
-        ));
-    };
-    if cell(row, 11) != entry.entry_id {
-        return Ok(review(
-            entry,
-            "The sheet row does not have this Entry ID, so it was not deleted.",
-        ));
+    let row = grid.get(usize::try_from(hit.sheet_row - 1).unwrap_or(usize::MAX));
+    if row.is_none_or(|row| cell(row, 11) != entry.entry_id) {
+        return Ok(finished_delete(entry));
     }
     let index = usize::try_from(hit.sheet_row - 1).map_err(|_| Error::InvalidSheetRow)?;
     sheet.delete_row(&hit.title, index)?;
-    Ok(SyncOutcome::Deleted {
-        entry_id: entry.entry_id.clone(),
-    })
+    Ok(finished_delete(entry))
+}
+
+fn finished_delete(entry: &Entry) -> SyncOutcome {
+    if entry.eod_only {
+        SyncOutcome::KeptLocal {
+            entry_id: entry.entry_id.clone(),
+        }
+    } else {
+        SyncOutcome::Deleted {
+            entry_id: entry.entry_id.clone(),
+        }
+    }
 }
 
 fn insert_new(
@@ -438,13 +469,13 @@ pub fn prepare_sheet_row(entry: &Entry, template: &RowTemplate) -> Result<[Sheet
     );
     let platform = require_option(
         "Platform",
-        entry.platform.as_str(),
+        entry.platform.map(Platform::as_str).unwrap_or(""),
         &template.platform_options,
         &mut problems,
     );
     let task_type = require_option(
         "Task Type",
-        entry.task_type.as_str(),
+        entry.task_type.map(TaskType::as_str).unwrap_or(""),
         &template.task_type_options,
         &mut problems,
     );
@@ -772,6 +803,7 @@ mod tests {
             minutes: "30".into(),
             task_type: "QA".into(),
             notes: String::new(),
+            eod_only: false,
         };
         let crate::outcome::SaveOutcome::Saved(entries) =
             tracker.save_tasks(&[input], false).unwrap()
@@ -821,6 +853,7 @@ mod tests {
             task_type: "QA".into(),
             notes: String::new(),
             work_date: "10-19-2026".into(),
+            eod_only: false,
         })
         .unwrap();
         assert!(matches!(
@@ -862,6 +895,7 @@ mod tests {
             task_type: "QA".into(),
             notes: String::new(),
             work_date: "10-19-2026".into(),
+            eod_only: false,
         })
         .unwrap();
         assert!(matches!(
@@ -923,6 +957,7 @@ mod tests {
             task_type: "QA".into(),
             notes: "checked".into(),
             work_date: "11-01-2026".into(),
+            eod_only: false,
         })
         .unwrap();
         assert!(matches!(
@@ -958,6 +993,7 @@ mod tests {
             task_type: "QA".into(),
             notes: String::new(),
             work_date: "01-15-2027".into(),
+            eod_only: false,
         })
         .unwrap();
         assert!(matches!(
@@ -982,13 +1018,17 @@ mod tests {
         flush_pending(&db, &mut sheet, clock().now).unwrap();
         db.queue_sheet_delete(&entry.entry_id).unwrap();
         sheet.tab_mut("Sanket - Oct").unwrap().rows[2][11] = "someone-else".into();
-        let refused = flush_pending(&db, &mut sheet, clock().now).unwrap();
-        assert!(matches!(refused[0], SyncOutcome::NeedsReview { .. }));
-        assert_eq!(sheet.tab_mut("Sanket - Oct").unwrap().rows.len(), 5);
-        assert!(db.get_entry(&entry.entry_id).unwrap().is_some());
+        let before = sheet.tab_mut("Sanket - Oct").unwrap().rows.clone();
+        let removed_locally = flush_pending(&db, &mut sheet, clock().now).unwrap();
+        assert!(matches!(removed_locally[0], SyncOutcome::Deleted { .. }));
+        assert_eq!(sheet.tab_mut("Sanket - Oct").unwrap().rows, before);
+        assert!(db.get_entry(&entry.entry_id).unwrap().is_none());
+        assert!(db.sync_notice().unwrap().is_none());
 
-        db.retry_needs_review(&entry.entry_id).unwrap();
-        sheet.tab_mut("Sanket - Oct").unwrap().rows[2][11] = entry.entry_id.clone();
+        let (db, entry) = saved_entry();
+        let mut sheet = MemorySheet::tracker();
+        flush_pending(&db, &mut sheet, clock().now).unwrap();
+        db.queue_sheet_delete(&entry.entry_id).unwrap();
         let removed = flush_pending(&db, &mut sheet, clock().now).unwrap();
         assert!(matches!(removed[0], SyncOutcome::Deleted { .. }));
         assert!(sheet
@@ -1136,6 +1176,7 @@ mod tests {
             minutes: "30".into(),
             task_type: "QA".into(),
             notes: String::new(),
+            eod_only: false,
         };
         let crate::outcome::SaveOutcome::Saved(entries) =
             tracker.save_tasks(&[input], false).unwrap()
@@ -1253,5 +1294,187 @@ mod tests {
         assert!(notice.contains("could not be created"));
         assert_eq!(sheet.tabs.len(), 1);
         assert_eq!(sheet.tab_mut("Himanshu - Oct").unwrap().rows, before);
+    }
+
+    struct Untouched;
+
+    impl SheetPort for Untouched {
+        fn tab_titles(&mut self) -> Result<Vec<String>, Error> {
+            panic!("an EOD-only entry called the sheet");
+        }
+        fn read_grid(&mut self, _: &str) -> Result<Vec<Vec<String>>, Error> {
+            panic!("an EOD-only entry called the sheet");
+        }
+        fn insert_row(&mut self, _: &str, _: usize, _: [SheetCell; 12]) -> Result<(), Error> {
+            panic!("an EOD-only entry called the sheet");
+        }
+        fn write_row(&mut self, _: &str, _: usize, _: [SheetCell; 12]) -> Result<(), Error> {
+            panic!("an EOD-only entry called the sheet");
+        }
+        fn row_template(&mut self, _: &str) -> Result<RowTemplate, Error> {
+            panic!("an EOD-only entry called the sheet");
+        }
+        fn delete_row(&mut self, _: &str, _: usize) -> Result<(), Error> {
+            panic!("an EOD-only entry called the sheet");
+        }
+        fn hide_entry_id_column(&mut self, _: &str) -> Result<(), Error> {
+            panic!("an EOD-only entry called the sheet");
+        }
+        fn ensure_entry_id_header(&mut self, _: &str) -> Result<(), Error> {
+            panic!("an EOD-only entry called the sheet");
+        }
+        fn associate_values(&mut self) -> Result<Vec<String>, Error> {
+            panic!("an EOD-only entry called the sheet");
+        }
+        fn duplicate_month_tab(&mut self, _: &str, _: &str) -> Result<(), Error> {
+            panic!("an EOD-only entry called the sheet");
+        }
+    }
+
+    fn eod_input(subject: &str) -> TaskInput {
+        TaskInput {
+            subject_line: subject.into(),
+            platform: "Facebook".into(),
+            minutes: "10".into(),
+            task_type: "Preview Link QA".into(),
+            notes: String::new(),
+            eod_only: true,
+        }
+    }
+
+    fn save_eod(subject: &str) -> (Database, Entry) {
+        let db = Database::open_in_memory().unwrap();
+        db.set_associate_name("Sanket").unwrap();
+        let tracker = Tracker::new(db.clone(), clock());
+        let crate::outcome::SaveOutcome::Saved(entries) =
+            tracker.save_tasks(&[eod_input(subject)], false).unwrap()
+        else {
+            panic!("saved");
+        };
+        (db, entries.into_iter().next().unwrap())
+    }
+
+    #[test]
+    fn an_eod_only_edit_or_delete_makes_no_sheet_calls() {
+        let (db, entry) = save_eod("Preview links QA");
+        let tracker = Tracker::new(db.clone(), clock());
+        assert!(entry.eod_only);
+        assert_eq!(db.pending_writes(clock().now).unwrap().len(), 0);
+        let _ = tracker
+            .edit_entry(
+                &entry.entry_id,
+                &EditInput {
+                    subject_line: "Preview links QA".into(),
+                    platform: "YouTube".into(),
+                    minutes: "12".into(),
+                    task_type: "Preview Link QA".into(),
+                    notes: String::new(),
+                    work_date: "10-19-2026".into(),
+                    eod_only: true,
+                },
+                false,
+            )
+            .unwrap();
+        flush_pending(&db, &mut Untouched, clock().now).unwrap();
+        assert_eq!(db.pending_writes(clock().now).unwrap().len(), 0);
+        assert!(matches!(
+            tracker.delete_entry(&entry.entry_id).unwrap(),
+            crate::Removal::Removed
+        ));
+        flush_pending(&db, &mut Untouched, clock().now).unwrap();
+        assert!(db.get_entry(&entry.entry_id).unwrap().is_none());
+    }
+
+    #[test]
+    fn toggling_a_normal_entry_to_eod_only_deletes_the_sheet_row() {
+        let (db, entry) = saved_entry();
+        let mut sheet = MemorySheet::tracker();
+        flush_pending(&db, &mut sheet, clock().now).unwrap();
+        let tracker = Tracker::new(db.clone(), clock());
+        let _ = tracker
+            .edit_entry(
+                &entry.entry_id,
+                &EditInput {
+                    subject_line: entry.subject_line.clone(),
+                    platform: "Facebook".into(),
+                    minutes: "30".into(),
+                    task_type: "QA".into(),
+                    notes: String::new(),
+                    work_date: "10-19-2026".into(),
+                    eod_only: true,
+                },
+                false,
+            )
+            .unwrap();
+        let outcomes = flush_pending(&db, &mut sheet, clock().now).unwrap();
+        assert!(matches!(outcomes[0], SyncOutcome::KeptLocal { .. }));
+        assert!(sheet.tab_mut("Sanket - Oct").unwrap().rows.iter().all(
+            |row| row.get(11).map(String::as_str) != Some(entry.entry_id.as_str())
+        ));
+        let kept = db.get_entry(&entry.entry_id).unwrap().unwrap();
+        assert!(kept.eod_only);
+        assert!(kept.sheet_row_number.is_none());
+        assert_eq!(db.pending_writes(clock().now).unwrap().len(), 0);
+        assert!(db.sync_notice().unwrap().is_none());
+    }
+
+    #[test]
+    fn toggling_an_eod_only_entry_back_inserts_a_new_sheet_row() {
+        let (db, entry) = save_eod("Local only");
+        let tracker = Tracker::new(db.clone(), clock());
+        let _ = tracker
+            .edit_entry(
+                &entry.entry_id,
+                &EditInput {
+                    subject_line: "Local only".into(),
+                    platform: "Facebook".into(),
+                    minutes: "10".into(),
+                    task_type: "Preview Link QA".into(),
+                    notes: String::new(),
+                    work_date: "10-19-2026".into(),
+                    eod_only: false,
+                },
+                false,
+            )
+            .unwrap();
+        let mut sheet = MemorySheet::tracker();
+        let outcomes = flush_pending(&db, &mut sheet, clock().now).unwrap();
+        assert!(matches!(outcomes[0], SyncOutcome::Synced { .. }));
+        assert!(sheet.tab_mut("Sanket - Oct").unwrap().rows.iter().any(
+            |row| row.get(11).map(String::as_str) == Some(entry.entry_id.as_str())
+        ));
+        let synced = db.get_entry(&entry.entry_id).unwrap().unwrap();
+        assert!(!synced.eod_only);
+        assert!(synced.sheet_row_number.is_some());
+    }
+
+    #[test]
+    fn a_recorded_missing_delete_clears_without_another_sheet_call() {
+        let (db, entry) = saved_entry();
+        db.mark_synced(&entry.entry_id, 3).unwrap();
+        db.queue_sheet_delete(&entry.entry_id).unwrap();
+        db.mark_needs_review(&entry.entry_id).unwrap();
+        db.set_sync_notice(Some(
+            "Phase B Campaign The Entry ID was not on the sheet, so it was not deleted.",
+        ))
+        .unwrap();
+        assert!(prepare_sync(&db).unwrap());
+        flush_pending(&db, &mut Untouched, clock().now).unwrap();
+        assert!(db.get_entry(&entry.entry_id).unwrap().is_none());
+        assert!(db.sync_notice().unwrap().is_none());
+        assert_eq!(db.queued_count().unwrap(), 0);
+        assert_eq!(db.needs_review_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn an_eod_only_entry_survives_a_restart_without_being_queued() {
+        let (db, entry) = save_eod("Preview links QA");
+        db.mark_queued_for_test(&entry.entry_id).unwrap();
+        assert_eq!(db.pending_writes(clock().now).unwrap().len(), 0);
+        flush_pending(&db, &mut Untouched, clock().now).unwrap();
+        let kept = db.get_entry(&entry.entry_id).unwrap().unwrap();
+        assert!(kept.eod_only);
+        assert_eq!(kept.sync_status, crate::SyncStatus::Synced);
+        assert_eq!(db.queued_count().unwrap(), 0);
     }
 }

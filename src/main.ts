@@ -9,6 +9,7 @@ interface LogEntry {
   subject_line: string;
   minutes: number;
   sync_status: string;
+  eod_only: boolean;
 }
 
 interface Session {
@@ -40,6 +41,7 @@ interface HistoryEntry {
   work_date: string;
   sync_status: string;
   pending_delete: boolean;
+  eod_only: boolean;
 }
 
 interface HistoryPayload {
@@ -66,6 +68,7 @@ interface Draft {
   minutes: string;
   taskType: string;
   notes: string;
+  eodOnly: boolean;
 }
 
 interface FieldError {
@@ -431,7 +434,8 @@ function hasUnsavedWork(): boolean {
       draft.platform.trim() !== "" ||
       draft.minutes.trim() !== "" ||
       draft.taskType.trim() !== "" ||
-      draft.notes.trim() !== "",
+      draft.notes.trim() !== "" ||
+      draft.eodOnly,
   );
 }
 
@@ -494,10 +498,12 @@ function paintToday(): void {
     const row = document.createElement("div");
     row.className = "today-row";
     const subject = document.createElement("span");
-    subject.textContent = `${entry.subject_line} · ${formatMinutes(entry.minutes)}`;
+    subject.textContent = entry.eod_only
+      ? entry.subject_line
+      : `${entry.subject_line} · ${formatMinutes(entry.minutes)}`;
     const status = document.createElement("span");
-    status.className = `pill ${entry.sync_status}`;
-    status.textContent = statusLabel(entry.sync_status);
+    status.className = `pill ${entry.eod_only ? "synced" : entry.sync_status}`;
+    status.textContent = entry.eod_only ? "EOD" : statusLabel(entry.sync_status);
     row.append(subject, status);
     today.append(row);
   }
@@ -733,13 +739,15 @@ function historyCard(entry: HistoryEntry): HTMLElement {
   top.append(subject, statusPill(entry));
   const meta = document.createElement("div");
   meta.className = "history-meta";
-  meta.append(
-    metaItem(platformIcon(entry.platform), entry.platform),
-    metaSplit(),
-    metaItem(miniIcon(TAG_ICON), entry.task_type),
-    metaSplit(),
-    metaItem(miniIcon(CLOCK_ICON), formatMinutes(entry.minutes)),
-  );
+  if (!entry.eod_only) {
+    meta.append(
+      metaItem(platformIcon(entry.platform), entry.platform),
+      metaSplit(),
+      metaItem(miniIcon(TAG_ICON), entry.task_type),
+      metaSplit(),
+      metaItem(miniIcon(CLOCK_ICON), formatMinutes(entry.minutes)),
+    );
+  }
   const notes = document.createElement("div");
   notes.className = "history-notes";
   const copy = document.createElement("p");
@@ -783,13 +791,20 @@ function historyCard(entry: HistoryEntry): HTMLElement {
     );
   }
   notes.append(copy, actions);
-  card.append(top, meta, notes);
+  card.append(top, ...(entry.eod_only ? [] : [meta]), notes);
   return card;
 }
 
 function statusPill(entry: HistoryEntry): HTMLElement {
   const wrap = document.createElement("div");
   wrap.className = "history-status";
+  if (entry.eod_only && entry.sync_status !== "needs_review") {
+    const pill = document.createElement("span");
+    pill.className = "status-pill eod";
+    pill.textContent = "EOD";
+    wrap.append(pill);
+    return wrap;
+  }
   const failed = entry.sync_status === "needs_review";
   const synced = entry.sync_status === "synced" && !entry.pending_delete;
   const pill = document.createElement("span");
@@ -871,11 +886,18 @@ function miniIcon(body: string): SVGSVGElement {
 function historyEditor(entry: HistoryEntry): HTMLElement {
   const form = document.createElement("div");
   form.className = "editor";
+  form.dataset.eodOnly = entry.eod_only ? "true" : "false";
   form.append(
+    eodToggle(entry.eod_only, (checked) => {
+      form.dataset.eodOnly = checked ? "true" : "false";
+      form.querySelectorAll<HTMLElement>("[data-eod-detail]").forEach((field) => {
+        field.hidden = checked;
+      });
+    }),
     labeledField("Subject line", "subject_line", "text", entry.subject_line),
-    labeledSelect("Platform", "platform", session?.platforms ?? [], entry.platform),
-    labeledSelect("Task type", "task_type", session?.task_types ?? [], entry.task_type),
-    labeledField("Minutes", "minutes", "text", String(entry.minutes)),
+    eodDetail(labeledSelect("Platform", "platform", session?.platforms ?? [], entry.platform), entry.eod_only),
+    eodDetail(labeledSelect("Task type", "task_type", session?.task_types ?? [], entry.task_type), entry.eod_only),
+    eodDetail(labeledField("Minutes", "minutes", "text", entry.minutes > 0 ? String(entry.minutes) : ""), entry.eod_only),
     labeledField("Notes", "notes", "text", entry.notes),
     labeledField("Date", "work_date", "date", sheetDateToInput(entry.work_date)),
   );
@@ -922,13 +944,17 @@ function labeledSelect(label: string, field: string, options: string[], value: s
   wrap.append(document.createTextNode(label));
   const select = document.createElement("select");
   select.dataset.field = field;
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = "Choose";
+  select.append(placeholder);
   for (const option of options) {
     const item = document.createElement("option");
     item.value = option;
     item.textContent = option;
-    item.selected = option === value;
     select.append(item);
   }
+  select.value = options.includes(value) ? value : "";
   wrap.append(select);
   const message = historyErrors.get(field);
   if (message) {
@@ -953,10 +979,11 @@ async function saveHistoryEdit(entryId: string, form: HTMLElement, acknowledge: 
     edit: {
       entry_id: entryId,
       subject_line: value("subject_line"),
-      platform: value("platform"),
-      minutes: value("minutes"),
-      task_type: value("task_type"),
+      platform: form.dataset.eodOnly === "true" ? "" : value("platform"),
+      minutes: form.dataset.eodOnly === "true" ? "" : value("minutes"),
+      task_type: form.dataset.eodOnly === "true" ? "" : value("task_type"),
       notes: value("notes"),
+      eod_only: form.dataset.eodOnly === "true",
       work_date: value("work_date").includes("-") && value("work_date").length === 10 && value("work_date")[4] === "-"
         ? inputDateToSheet(value("work_date"))
         : value("work_date"),
@@ -1226,13 +1253,7 @@ function paintTasks(): void {
       head.append(title, remove);
       card.append(head);
     }
-    card.append(
-      field("Subject line", "text", draft.subject, "subject_line", index, (value) => {
-        draft.subject = value;
-      }),
-      entryFields(draft, index),
-      notesField(draft),
-    );
+    card.append(subjectRow(draft, index), entryFields(draft, index), notesField(draft));
     tasks.append(card);
   });
   if (pendingFocus !== null) {
@@ -1318,10 +1339,11 @@ async function onSave(acknowledge: boolean): Promise<void> {
   const count = drafts.length;
   const payload = drafts.map((draft) => ({
     subject_line: draft.subject,
-    platform: draft.platform,
-    minutes: draft.minutes,
-    task_type: draft.taskType,
+    platform: draft.eodOnly ? "" : draft.platform,
+    minutes: draft.eodOnly ? "" : draft.minutes,
+    task_type: draft.eodOnly ? "" : draft.taskType,
     notes: draft.notes,
+    eod_only: draft.eodOnly,
   }));
   saving = true;
   save.disabled = true;
@@ -1541,6 +1563,48 @@ async function closePanel(gentle = false): Promise<void> {
   }, reduceMotion ? (gentle ? 160 : 0) : gentle ? 220 : 160);
 }
 
+function subjectRow(draft: Draft, index: number): HTMLElement {
+  const row = document.createElement("div");
+  row.className = "subject-row";
+  row.append(
+    field("Subject line", "text", draft.subject, "subject_line", index, (value) => {
+      draft.subject = value;
+    }),
+    eodToggle(draft.eodOnly, (checked) => {
+      draft.eodOnly = checked;
+      paint();
+    }),
+  );
+  return row;
+}
+
+function eodToggle(checked: boolean, onChange: (checked: boolean) => void): HTMLElement {
+  const wrap = document.createElement("div");
+  wrap.className = "eod-toggle";
+  const label = document.createElement("label");
+  const input = document.createElement("input");
+  input.type = "checkbox";
+  input.checked = checked;
+  input.addEventListener("change", () => {
+    onChange(input.checked);
+  });
+  label.append(input, bookIcon(), document.createTextNode("EOD"));
+  const info = document.createElement("button");
+  info.type = "button";
+  info.className = "eod-info";
+  info.setAttribute("aria-label", "About EOD only");
+  info.title = "EOD only. This task stays on this computer and is left out of the Google Sheet.";
+  info.textContent = "i";
+  wrap.append(label, info);
+  return wrap;
+}
+
+function bookIcon(): SVGSVGElement {
+  return svg(
+    '<path d="M3.2 3.2h4.1c.7.6 1.5.9 2.3.9s1.6-.3 2.3-.9h4.1V13H9.6c-.7.5-1.5.8-2.3.8s-1.6-.3-2.3-.8H3.2V3.2z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M8 4.1v9.7" fill="none" stroke="currentColor" stroke-width="1.3"/>',
+  );
+}
+
 function field(
   label: string,
   type: string,
@@ -1584,6 +1648,7 @@ function field(
 function entryFields(draft: Draft, index: number): HTMLElement {
   const row = document.createElement("div");
   row.className = "entry-row";
+  row.hidden = draft.eodOnly;
   row.append(
     selectField("Platform", draft.platform, session?.platforms ?? [], "platform", index, (value) => {
       draft.platform = value;
@@ -1825,8 +1890,17 @@ function svg(body: string): SVGSVGElement {
   return icon;
 }
 
+function eodDetail(field: HTMLElement, hidden: boolean): HTMLElement {
+  field.dataset.eodDetail = "true";
+  field.hidden = hidden;
+  return field;
+}
+
 function pendingMinutes(): number {
   return drafts.reduce((sum, draft) => {
+    if (draft.eodOnly) {
+      return sum;
+    }
     const value = draft.minutes.trim();
     if (!/^\d+$/.test(value)) {
       return sum;
@@ -1866,7 +1940,7 @@ function formatMinutes(minutes: number): string {
 }
 
 function blankDraft(): Draft {
-  return { subject: "", platform: "", minutes: "", taskType: "", notes: "" };
+  return { subject: "", platform: "", minutes: "", taskType: "", notes: "", eodOnly: false };
 }
 
 function required<T extends Element>(selector: string): T {

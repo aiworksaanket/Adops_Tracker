@@ -58,6 +58,6 @@ pub use sheet::{
     TrackerDates, ENTRY_ID_COLUMN, ENTRY_ID_HEADER, MINS_COLUMN_INDEX, MINS_HEADER,
     TEST_SPREADSHEET_ID,
 };
-pub use sync::{dismiss_retired_footer_notice, flush_pending, SheetPort, SyncOutcome};
+pub use sync::{dismiss_retired_footer_notice, flush_pending, prepare_sync, SheetPort, SyncOutcome};
 pub use tracker::{App, DaySummary, HistoryDay, Removal, Tracker};
 pub use validation::{EditInput, Field, FieldError, TaskInput, ValidationFailure};

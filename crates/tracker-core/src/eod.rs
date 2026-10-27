@@ -43,14 +43,23 @@ pub fn render_eod(work_date: NaiveDate, entries: &[Entry]) -> EodDraft {
     for task_type in [TaskType::Qa, TaskType::Trafficking, TaskType::PreviewLinkQa] {
         let mut platforms = Vec::new();
         for entry in &included {
-            if entry.task_type == task_type && !platforms.contains(&entry.platform) {
-                platforms.push(entry.platform);
+            if !is_campaign_task(entry) || entry.task_type != Some(task_type) {
+                continue;
+            }
+            let Some(platform) = entry.platform else {
+                continue;
+            };
+            if !platforms.contains(&platform) {
+                platforms.push(platform);
             }
         }
         for platform in platforms {
             let mut lines = vec![fixed_heading(task_type, platform)];
             for entry in &included {
-                if entry.task_type == task_type && entry.platform == platform {
+                if is_campaign_task(entry)
+                    && entry.task_type == Some(task_type)
+                    && entry.platform == Some(platform)
+                {
                     lines.push(fixed_bullet(entry));
                 }
             }
@@ -60,7 +69,7 @@ pub fn render_eod(work_date: NaiveDate, entries: &[Entry]) -> EodDraft {
     let additional: Vec<&Entry> = included
         .iter()
         .copied()
-        .filter(|entry| !is_fixed(entry.task_type))
+        .filter(|entry| !(is_campaign_task(entry) && is_fixed(entry.task_type)))
         .collect();
     if !additional.is_empty() {
         let mut lines = vec!["Additional Tasks:".to_string()];
@@ -81,10 +90,29 @@ pub fn render_eod(work_date: NaiveDate, entries: &[Entry]) -> EodDraft {
     }
 }
 
-fn is_fixed(task_type: TaskType) -> bool {
+/// A campaign row starts with "Multicultural" and names a real platform.
+/// EOD-only summaries, Platform None, and a blank platform stay out.
+fn is_campaign_task(entry: &Entry) -> bool {
+    if entry.eod_only {
+        return false;
+    }
+    let Some(platform) = entry.platform else {
+        return false;
+    };
+    if platform == Platform::None {
+        return false;
+    }
+    entry
+        .subject_line
+        .trim_start()
+        .get(.."Multicultural".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("Multicultural"))
+}
+
+fn is_fixed(task_type: Option<TaskType>) -> bool {
     matches!(
         task_type,
-        TaskType::Qa | TaskType::Trafficking | TaskType::PreviewLinkQa
+        Some(TaskType::Qa | TaskType::Trafficking | TaskType::PreviewLinkQa)
     )
 }
 
@@ -105,10 +133,11 @@ fn fixed_bullet(entry: &Entry) -> String {
 }
 
 fn additional_bullet(entry: &Entry) -> String {
-    with_notes(
-        &format!("- {} ({})", entry.subject_line, entry.task_type.as_str()),
-        entry.notes.as_deref(),
-    )
+    let line = match entry.task_type {
+        Some(task_type) => format!("- {} ({})", entry.subject_line, task_type.as_str()),
+        None => format!("- {}", entry.subject_line),
+    };
+    with_notes(&line, entry.notes.as_deref())
 }
 
 fn with_notes(line: &str, notes: Option<&str>) -> String {
@@ -182,9 +211,9 @@ mod tests {
             subject_line: subject.to_string(),
             status: COMPLETED_STATUS.to_string(),
             associate: "Sanket".to_string(),
-            platform,
+            platform: Some(platform),
             minutes: 15,
-            task_type,
+            task_type: Some(task_type),
             notes: notes.map(str::to_string),
             sheet_row_number: None,
             sync_status: status,
@@ -192,6 +221,7 @@ mod tests {
             retry_count: 0,
             pre_edit: None,
             pending_delete: false,
+            eod_only: false,
         }
     }
 
@@ -200,7 +230,7 @@ mod tests {
         let entries = vec![
             row(
                 1,
-                "Campaign Alpha",
+                "Multicultural Campaign Alpha",
                 Platform::Facebook,
                 TaskType::Qa,
                 None,
@@ -208,7 +238,7 @@ mod tests {
             ),
             row(
                 2,
-                "Campaign Beta",
+                "Multicultural Campaign Beta",
                 Platform::Facebook,
                 TaskType::Qa,
                 Some("resized"),
@@ -216,7 +246,7 @@ mod tests {
             ),
             row(
                 3,
-                "Campaign Gamma",
+                "Multicultural Campaign Gamma",
                 Platform::Dv360,
                 TaskType::Qa,
                 None,
@@ -224,7 +254,7 @@ mod tests {
             ),
             row(
                 4,
-                "Campaign Delta",
+                "Multicultural Campaign Delta",
                 Platform::Facebook,
                 TaskType::Trafficking,
                 None,
@@ -251,7 +281,7 @@ mod tests {
         assert_eq!(draft.subject, "Agency_EOD_Summary_10.19.2026");
         assert_eq!(
             draft.body,
-            "Hi Team,\n\nPlease find today\u{2019}s updates below:\n\nPerformed QA for the below Campaigns on Facebook:\n- Campaign Alpha\n- Campaign Beta - resized\n\nPerformed QA for the below Campaigns on DV360:\n- Campaign Gamma\n\nTrafficked Below Campaigns on Facebook:\n- Campaign Delta\n\nAdditional Tasks:\n- Team meeting (Operations)\n- Weekly numbers (Reporting) - final"
+            "Hi Team,\n\nPlease find today\u{2019}s updates below:\n\nPerformed QA for the below Campaigns on Facebook:\n- Multicultural Campaign Alpha\n- Multicultural Campaign Beta - resized\n\nPerformed QA for the below Campaigns on DV360:\n- Multicultural Campaign Gamma\n\nTrafficked Below Campaigns on Facebook:\n- Multicultural Campaign Delta\n\nAdditional Tasks:\n- Team meeting (Operations)\n- Weekly numbers (Reporting) - final"
         );
         assert_eq!(
             draft.notice.as_deref(),
@@ -265,7 +295,7 @@ mod tests {
     fn a_meta_note_does_not_change_a_facebook_heading() {
         let entries = vec![row(
             1,
-            "Campaign Alpha",
+            "Multicultural Campaign Alpha",
             Platform::Facebook,
             TaskType::Qa,
             Some("Meta"),
@@ -275,7 +305,7 @@ mod tests {
         assert!(draft
             .body
             .contains("Performed QA for the below Campaigns on Facebook:"));
-        assert!(draft.body.contains("- Campaign Alpha - Meta"));
+        assert!(draft.body.contains("- Multicultural Campaign Alpha - Meta"));
         assert!(!draft.body.contains("on Meta"));
         assert!(draft.notice.is_none());
     }
@@ -294,7 +324,7 @@ mod tests {
         let entries = vec![
             row(
                 1,
-                "Same name",
+                "Multicultural Same name",
                 Platform::YouTube,
                 TaskType::PreviewLinkQa,
                 None,
@@ -302,7 +332,7 @@ mod tests {
             ),
             row(
                 2,
-                "Same name",
+                "Multicultural Same name",
                 Platform::YouTube,
                 TaskType::PreviewLinkQa,
                 None,
@@ -320,7 +350,7 @@ mod tests {
         let draft = sample(&entries);
         assert_eq!(
             draft.body,
-            "Hi Team,\n\nPlease find today\u{2019}s updates below:\n\nPerformed Preview links QA for the below Campaigns on YouTube:\n- Same name\n- Same name\n\nAdditional Tasks:\n- Standup (Client Call)"
+            "Hi Team,\n\nPlease find today\u{2019}s updates below:\n\nPerformed Preview links QA for the below Campaigns on YouTube:\n- Multicultural Same name\n- Multicultural Same name\n\nAdditional Tasks:\n- Standup (Client Call)"
         );
         assert_eq!(
             draft.notice.as_deref(),
@@ -363,6 +393,7 @@ mod tests {
                     minutes: "15".into(),
                     task_type: "QA".into(),
                     notes: String::new(),
+                    eod_only: false,
                 }],
                 false,
             )
@@ -381,6 +412,7 @@ mod tests {
                         task_type: "QA".into(),
                         notes: String::new(),
                         work_date: "10-19-2026".into(),
+                        eod_only: false,
                     },
                     true,
                 )
@@ -390,5 +422,239 @@ mod tests {
         let draft = tracker.end_of_day().unwrap();
         assert!(draft.body.contains("- Campaign Alpha"));
         assert!(!draft.body.contains("Old name"));
+    }
+
+    #[test]
+    fn multicultural_qa_on_dv360_uses_the_qa_heading() {
+        let draft = sample(&[row(
+            1,
+            "Multicultural Spring Flight",
+            Platform::Dv360,
+            TaskType::Qa,
+            None,
+            SyncStatus::Synced,
+        )]);
+        assert!(draft
+            .body
+            .contains("Performed QA for the below Campaigns on DV360:\n- Multicultural Spring Flight"));
+        assert!(!draft.body.contains("Additional Tasks:"));
+    }
+
+    #[test]
+    fn multicultural_trafficking_uses_the_trafficking_heading() {
+        let draft = sample(&[row(
+            1,
+            "Multicultural Launch",
+            Platform::Facebook,
+            TaskType::Trafficking,
+            None,
+            SyncStatus::Synced,
+        )]);
+        assert!(draft
+            .body
+            .contains("Trafficked Below Campaigns on Facebook:\n- Multicultural Launch"));
+        assert!(!draft.body.contains("Additional Tasks:"));
+    }
+
+    #[test]
+    fn multicultural_preview_link_qa_uses_that_heading() {
+        let draft = sample(&[row(
+            1,
+            "Multicultural Preview Set",
+            Platform::YouTube,
+            TaskType::PreviewLinkQa,
+            None,
+            SyncStatus::Synced,
+        )]);
+        assert!(draft.body.contains(
+            "Performed Preview links QA for the below Campaigns on YouTube:\n- Multicultural Preview Set"
+        ));
+        assert!(!draft.body.contains("Additional Tasks:"));
+    }
+
+    #[test]
+    fn an_ordinary_qa_task_on_none_stays_under_additional_tasks() {
+        let draft = sample(&[row(
+            1,
+            "Checked Pacing Doc - Tier 2",
+            Platform::None,
+            TaskType::Qa,
+            None,
+            SyncStatus::Synced,
+        )]);
+        assert_eq!(
+            draft.body,
+            "Hi Team,\n\nPlease find today\u{2019}s updates below:\n\nAdditional Tasks:\n- Checked Pacing Doc - Tier 2 (QA)"
+        );
+        assert!(!draft.body.contains("on None"));
+    }
+
+    #[test]
+    fn a_non_multicultural_trafficking_task_stays_under_additional_tasks() {
+        let draft = sample(&[row(
+            1,
+            "Built the placement list",
+            Platform::Dv360,
+            TaskType::Trafficking,
+            None,
+            SyncStatus::Synced,
+        )]);
+        assert!(draft
+            .body
+            .contains("Additional Tasks:\n- Built the placement list (Trafficking)"));
+        assert!(!draft.body.contains("Trafficked Below Campaigns"));
+    }
+
+    #[test]
+    fn multicultural_with_platform_none_stays_under_additional_tasks() {
+        let draft = sample(&[row(
+            1,
+            "Multicultural Office Hours",
+            Platform::None,
+            TaskType::Qa,
+            None,
+            SyncStatus::Synced,
+        )]);
+        assert!(draft
+            .body
+            .contains("Additional Tasks:\n- Multicultural Office Hours (QA)"));
+        assert!(!draft.body.contains("Performed QA"));
+        assert!(!draft.body.contains("on None"));
+    }
+
+    #[test]
+    fn lowercase_or_indented_multicultural_is_still_a_campaign() {
+        let draft = sample(&[
+            row(
+                1,
+                "  multicultural Evening Flight",
+                Platform::Dv360,
+                TaskType::Qa,
+                None,
+                SyncStatus::Synced,
+            ),
+            row(
+                2,
+                "MULTICULTURAL Morning Flight",
+                Platform::Facebook,
+                TaskType::Qa,
+                None,
+                SyncStatus::Synced,
+            ),
+        ]);
+        assert!(draft
+            .body
+            .contains("Performed QA for the below Campaigns on DV360:\n-   multicultural Evening Flight"));
+        assert!(draft.body.contains(
+            "Performed QA for the below Campaigns on Facebook:\n- MULTICULTURAL Morning Flight"
+        ));
+        assert!(!draft.body.contains("Additional Tasks:"));
+    }
+
+    #[test]
+    fn an_eod_only_task_is_listed_once_under_additional_tasks() {
+        let mut summary = row(
+            1,
+            "Multicultural Wrap Up",
+            Platform::Dv360,
+            TaskType::Qa,
+            None,
+            SyncStatus::Synced,
+        );
+        summary.eod_only = true;
+        let draft = sample(&[summary]);
+        assert!(draft
+            .body
+            .contains("Additional Tasks:\n- Multicultural Wrap Up (QA)"));
+        assert!(!draft.body.contains("Performed QA"));
+        assert_eq!(draft.body.matches("Multicultural Wrap Up").count(), 1);
+    }
+
+    #[test]
+    fn campaign_headings_never_say_on_none() {
+        let mut eod_only = row(
+            4,
+            "Multicultural Local Recap",
+            Platform::Dv360,
+            TaskType::Qa,
+            Some("sent"),
+            SyncStatus::Synced,
+        );
+        eod_only.eod_only = true;
+        let mut blank_platform = row(
+            5,
+            "Multicultural Missing Platform",
+            Platform::Dv360,
+            TaskType::Trafficking,
+            None,
+            SyncStatus::Synced,
+        );
+        blank_platform.platform = None;
+        let draft = sample(&[
+            row(
+                1,
+                "Multicultural Spring Flight",
+                Platform::Dv360,
+                TaskType::Qa,
+                None,
+                SyncStatus::Synced,
+            ),
+            row(
+                2,
+                "Multicultural Launch",
+                Platform::Facebook,
+                TaskType::Trafficking,
+                None,
+                SyncStatus::Synced,
+            ),
+            row(
+                3,
+                "Multicultural Preview Set",
+                Platform::YouTube,
+                TaskType::PreviewLinkQa,
+                None,
+                SyncStatus::Synced,
+            ),
+            eod_only,
+            blank_platform,
+            row(
+                6,
+                "Checked Pacing Doc - Tier 2",
+                Platform::None,
+                TaskType::Qa,
+                None,
+                SyncStatus::Synced,
+            ),
+            row(
+                7,
+                "Built the placement list",
+                Platform::Dv360,
+                TaskType::Trafficking,
+                None,
+                SyncStatus::Synced,
+            ),
+            row(
+                8,
+                "  multicultural Evening Flight",
+                Platform::Cm360,
+                TaskType::Qa,
+                None,
+                SyncStatus::Synced,
+            ),
+            row(
+                9,
+                "Multicultural Office Hours",
+                Platform::None,
+                TaskType::Qa,
+                None,
+                SyncStatus::Synced,
+            ),
+        ]);
+        assert!(!draft.body.contains("on None"));
+        assert_eq!(draft.body.matches("Multicultural Local Recap").count(), 1);
+        assert_eq!(
+            draft.body,
+            "Hi Team,\n\nPlease find today\u{2019}s updates below:\n\nPerformed QA for the below Campaigns on DV360:\n- Multicultural Spring Flight\n\nPerformed QA for the below Campaigns on CM360:\n-   multicultural Evening Flight\n\nTrafficked Below Campaigns on Facebook:\n- Multicultural Launch\n\nPerformed Preview links QA for the below Campaigns on YouTube:\n- Multicultural Preview Set\n\nAdditional Tasks:\n- Multicultural Local Recap (QA) - sent\n- Multicultural Missing Platform (Trafficking)\n- Checked Pacing Doc - Tier 2 (QA)\n- Built the placement list (Trafficking)\n- Multicultural Office Hours (QA)"
+        );
     }
 }

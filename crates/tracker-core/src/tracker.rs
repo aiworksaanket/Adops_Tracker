@@ -45,6 +45,14 @@ impl Tracker<SystemClock> {
     }
 }
 
+fn logged_minutes(entry: &Entry) -> i64 {
+    if entry.eod_only {
+        0
+    } else {
+        i64::from(entry.minutes)
+    }
+}
+
 impl<C: Clock> Tracker<C> {
     pub fn new(db: Database, clock: C) -> Self {
         Self { db, clock }
@@ -112,7 +120,7 @@ impl<C: Clock> Tracker<C> {
     /// One work day, including a day with no rows. The total is that day's minutes only.
     pub fn history_day(&self, work_date: NaiveDate) -> Result<HistoryDay, Error> {
         let entries = self.history(work_date)?;
-        let total_minutes = entries.iter().map(|entry| i64::from(entry.minutes)).sum();
+        let total_minutes = entries.iter().map(logged_minutes).sum();
         Ok(HistoryDay {
             work_date,
             total_minutes,
@@ -142,7 +150,7 @@ impl<C: Clock> Tracker<C> {
                 });
             }
             let day = days.last_mut().expect("day was just pushed");
-            day.total_minutes += i64::from(entry.minutes);
+            day.total_minutes += logged_minutes(&entry);
             day.entries.push(entry);
         }
         Ok(days)
@@ -151,7 +159,10 @@ impl<C: Clock> Tracker<C> {
     /// Delete a local entry, or queue a sheet delete after the Entry ID check.
     pub fn delete_entry(&self, entry_id: &str) -> Result<Removal, Error> {
         let entry = self.own_entry(entry_id)?;
-        if entry.sheet_row_number.is_none() {
+        if entry.eod_only {
+            self.db.delete_entry_row(entry_id)?;
+            Ok(Removal::Removed)
+        } else if entry.sheet_row_number.is_none() {
             self.db.delete_local_entry(entry_id)?;
             Ok(Removal::Removed)
         } else {
@@ -162,7 +173,11 @@ impl<C: Clock> Tracker<C> {
 
     /// Queue a Needs review entry for the same row check.
     pub fn retry_entry(&self, entry_id: &str) -> Result<(), Error> {
-        let _ = self.own_entry(entry_id)?;
+        let entry = self.own_entry(entry_id)?;
+        if entry.eod_only && !entry.pending_delete {
+            self.db.settle_local(entry_id)?;
+            return Ok(());
+        }
         self.db.retry_needs_review(entry_id)
     }
 

@@ -4,7 +4,8 @@ use std::time::Duration;
 use chrono::Utc;
 use tauri::{AppHandle, Emitter, Manager};
 use tracker_core::{
-    dismiss_retired_footer_notice, flush_pending, GoogleSheet, SecretKey, TEST_SPREADSHEET_ID,
+    dismiss_retired_footer_notice, flush_pending, prepare_sync, GoogleSheet, SecretKey,
+    TEST_SPREADSHEET_ID,
 };
 
 use crate::state::AppState;
@@ -20,7 +21,9 @@ fn run_once(app: &AppHandle) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
-    if dismiss_retired_footer_notice(state.tracker.database()).unwrap_or(false) {
+    if dismiss_retired_footer_notice(state.tracker.database()).unwrap_or(false)
+        || prepare_sync(state.tracker.database()).unwrap_or(false)
+    {
         let _ = app.emit_to("panel", "sync-updated", ());
     }
     let key = {
