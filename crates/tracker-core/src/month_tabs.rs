@@ -1,6 +1,5 @@
-use chrono::{Datelike, NaiveDate, NaiveTime};
+use chrono::{Datelike, NaiveDate};
 
-use crate::clock::work_date_for;
 use crate::error::Error;
 use crate::sheet::{
     associate_label, find_associate_tab, month_abbrev, new_month_tab_name, previous_month,
@@ -169,14 +168,14 @@ fn already_exists(error: &Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clock::FixedClock;
+    use crate::clock::{work_date_for, FixedClock};
     use crate::model::SyncStatus;
     use crate::outcome::SaveOutcome;
     use crate::sheet::{RowTemplate, SheetCell};
     use crate::sync::SheetPort;
     use crate::validation::TaskInput;
     use crate::Tracker;
-    use chrono::{TimeZone, Utc};
+    use chrono::{NaiveTime, TimeZone, Utc};
 
     struct FakeSheet {
         titles: Vec<String>,

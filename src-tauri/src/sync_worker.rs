@@ -4,8 +4,8 @@ use std::time::Duration;
 use chrono::Utc;
 use tauri::{AppHandle, Emitter, Manager};
 use tracker_core::{
-    dismiss_retired_footer_notice, flush_pending, prepare_sync, sync_after_month_tabs, GoogleSheet,
-    SecretKey, SystemClock, TEST_SPREADSHEET_ID,
+    dismiss_retired_footer_notice, flush_pending, prepare_sync, sync_after_month_tabs, Clock,
+    GoogleSheet, SecretKey, SystemClock, TEST_SPREADSHEET_ID,
 };
 
 use crate::state::AppState;
