@@ -12,13 +12,14 @@ use tauri::tray::TrayIconBuilder;
 use tauri::{Emitter, Manager, WindowEvent};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
-use tracker_core::{launch_needs_settings, parse_clipboard, KeyStatus, ParsedClipboard};
+use tracker_core::{import_clipboard, launch_needs_settings, KeyStatus};
 
 use crate::state::AppState;
 
 #[derive(Clone, Serialize)]
 struct PanelOpen {
     subjects: Vec<String>,
+    note: Option<String>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -159,12 +160,8 @@ fn open_from_shortcut(app: &tauri::AppHandle) {
         return;
     }
     let text = app.clipboard().read_text().unwrap_or_default();
-    let subjects = match parse_clipboard(&text) {
-        ParsedClipboard::Blank => Vec::new(),
-        ParsedClipboard::Single(line) => vec![line],
-        ParsedClipboard::Multiple(lines) => lines,
-    };
-    reveal(app, &window, subjects);
+    let imported = import_clipboard(&text);
+    reveal(app, &window, imported.lines, imported.note);
 }
 
 fn open_eod(app: &tauri::AppHandle) {
@@ -200,12 +197,17 @@ fn open_blank(app: &tauri::AppHandle) {
         let _ = app.emit_to("panel", "show-entry", ());
         return;
     }
-    reveal(app, &window, Vec::new());
+    reveal(app, &window, Vec::new(), None);
 }
 
-fn reveal(app: &tauri::AppHandle, window: &tauri::WebviewWindow, subjects: Vec<String>) {
+fn reveal(
+    app: &tauri::AppHandle,
+    window: &tauri::WebviewWindow,
+    subjects: Vec<String>,
+    note: Option<String>,
+) {
     show_panel(window);
-    let _ = app.emit_to("panel", "panel-open", PanelOpen { subjects });
+    let _ = app.emit_to("panel", "panel-open", PanelOpen { subjects, note });
 }
 
 static PLACED_DEFAULT: AtomicBool = AtomicBool::new(false);

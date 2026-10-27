@@ -106,6 +106,7 @@ let banner: { tone: "warn" | "block" | "error" | "note"; title: string; body: st
 let saving = false;
 let success = false;
 let shortcutNote = "";
+let importNote = "";
 let historyDays: HistoryDay[] = [];
 let historyDate = "";
 let currentView: "entry" | "history" | "settings" | "eod" = "entry";
@@ -349,9 +350,9 @@ async function boot(): Promise<void> {
       "Shift+Z is unavailable. Use the menu bar icon. On macOS, allow AdOps Work Tracker in Accessibility settings.";
     paintChrome();
   });
-  await listen<{ subjects: string[] }>("panel-open", (event) => {
+  await listen<{ subjects: string[]; note?: string | null }>("panel-open", (event) => {
     showEntry();
-    void refreshAndOpen(event.payload.subjects);
+    void refreshAndOpen(event.payload.subjects, event.payload.note ?? "");
   });
   await listen("show-settings", () => {
     void openSettings();
@@ -392,28 +393,48 @@ async function boot(): Promise<void> {
   }
 }
 
-async function refreshAndOpen(subjects: string[]): Promise<void> {
+async function refreshAndOpen(subjects: string[], note: string): Promise<void> {
   let sessionError = "";
   try {
     session = await invoke<Session>("session");
   } catch (error) {
     sessionError = error instanceof Error ? error.message : "The local database could not be read.";
   }
-  applySubjects(subjects);
+  applySubjects(subjects, note);
   if (sessionError) {
     banner = { tone: "error", title: "Could not open the local log", body: sessionError };
     paintChrome();
   }
 }
 
-function applySubjects(subjects: string[]): void {
+function applySubjects(subjects: string[], note: string): void {
+  if (hasUnsavedWork()) {
+    paint();
+    focusMinutes();
+    return;
+  }
   success = false;
   panel.classList.remove("is-success", "is-closing");
   errors = [];
   banner = null;
+  importNote = note;
   drafts = subjects.length === 0 ? [blankDraft()] : subjects.map((subject) => ({ ...blankDraft(), subject }));
   paint();
   focusMinutes();
+}
+
+function hasUnsavedWork(): boolean {
+  if (drafts.length > 1) {
+    return true;
+  }
+  return drafts.some(
+    (draft) =>
+      draft.subject.trim() !== "" ||
+      draft.platform.trim() !== "" ||
+      draft.minutes.trim() !== "" ||
+      draft.taskType.trim() !== "" ||
+      draft.notes.trim() !== "",
+  );
 }
 
 function paint(): void {
@@ -1235,6 +1256,12 @@ function paintActions(): void {
   if (shortcutNote) {
     actions.append(bannerElement("note", "Shortcut", shortcutNote));
   }
+  if (importNote) {
+    const note = document.createElement("p");
+    note.className = "muted";
+    note.textContent = importNote;
+    actions.append(note);
+  }
   if (session?.notice) {
     actions.append(bannerElement("note", "Sheet sync", session.notice));
   }
@@ -1366,6 +1393,7 @@ async function closePanel(): Promise<void> {
     success = false;
     banner = null;
     errors = [];
+    importNote = "";
     drafts = [blankDraft()];
     panel.classList.remove("is-closing", "is-success");
     paint();

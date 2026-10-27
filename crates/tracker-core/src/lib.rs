@@ -36,7 +36,7 @@ pub use auth::{
     SHEET_SHARE_INSTRUCTIONS,
 };
 pub use backoff::delay_for_retry_count;
-pub use clipboard::{parse_clipboard, ParsedClipboard};
+pub use clipboard::{import_clipboard, parse_clipboard, ParsedClipboard, SubjectImport};
 pub use clock::{work_date_for, Clock, FixedClock, SystemClock};
 pub use daily_limit::{
     band_for_total, evaluate_daily_limit, DailyLimitOutcome, LimitBand, SavePermission,
