@@ -118,7 +118,7 @@ fn render_sources(work_date: NaiveDate, sources: &[EodSource]) -> EodDraft {
         .count();
     let mut sections = Vec::new();
     for platform in EodCampaignPlatform::QA_ORDER {
-        push_campaign_section(&mut sections, &tasks, TaskType::Qa, platform);
+        push_qa_campaign_section(&mut sections, &tasks, platform);
     }
     for platform in EodCampaignPlatform::QA_ORDER {
         push_campaign_section(&mut sections, &tasks, TaskType::Trafficking, platform);
@@ -177,6 +177,28 @@ fn windows_newlines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\n', "\r\n")
 }
 
+fn push_qa_campaign_section(
+    sections: &mut Vec<String>,
+    tasks: &[DisplayTask],
+    platform: EodCampaignPlatform,
+) {
+    let mut lines = Vec::new();
+    for task in tasks {
+        if is_campaign_task(task)
+            && task_in_qa_campaign_section(task)
+            && campaign_platform(task) == Some(platform)
+        {
+            if lines.is_empty() {
+                lines.push(campaign_heading(TaskType::Qa, platform));
+            }
+            lines.push(task_bullet(task));
+        }
+    }
+    if !lines.is_empty() {
+        sections.push(lines.join("\n"));
+    }
+}
+
 fn push_campaign_section(
     sections: &mut Vec<String>,
     tasks: &[DisplayTask],
@@ -200,13 +222,20 @@ fn push_campaign_section(
     }
 }
 
-/// Multicultural + QA or Trafficking + DV360/CM360/META/Google ads, not EOD-only.
+fn task_in_qa_campaign_section(task: &DisplayTask) -> bool {
+    matches!(
+        task.task_type,
+        Some(TaskType::Qa | TaskType::PreviewLinkQa)
+    )
+}
+
+/// Multicultural + QA, Preview Link QA, or Trafficking + a campaign platform, not EOD-only.
 fn is_campaign_task(task: &DisplayTask) -> bool {
     if task.eod_only || !multicultural_subject(&task.subject) {
         return false;
     }
     match task.task_type {
-        Some(TaskType::Qa | TaskType::Trafficking) => {}
+        Some(TaskType::Qa | TaskType::Trafficking | TaskType::PreviewLinkQa) => {}
         _ => return false,
     }
     matches!(task.eod_platform, EodPlatform::Campaign(_))
@@ -681,7 +710,7 @@ mod tests {
     }
 
     #[test]
-    fn multicultural_preview_link_qa_stays_under_additional_tasks() {
+    fn multicultural_preview_link_qa_uses_the_qa_heading_on_a_campaign_platform() {
         let draft = sample(&[row(
             1,
             "Multicultural Preview Set",
@@ -690,11 +719,10 @@ mod tests {
             None,
             SyncStatus::Synced,
         )]);
-        assert!(draft
-            .body
-            .contains("Additional Tasks:\n- Multicultural Preview Set"));
-        assert!(!draft.body.contains("Performed Preview"));
-        assert!(!draft.body.contains("Performed QA"));
+        assert!(draft.body.contains(
+            "Performed QA for the below Campaigns on CM360:\n- Multicultural Preview Set"
+        ));
+        assert!(!draft.body.contains("Additional Tasks:"));
     }
 
     #[test]
