@@ -70,7 +70,7 @@ impl<C: Clock> Tracker<C> {
         self.db.configured_associate()
     }
 
-    /// Local save. This does not call the network. A blocked daily total is not written.
+    /// Local save. This does not call the network. Minutes past nine hours are saved and queued for the sheet.
     pub fn save_tasks(
         &self,
         tasks: &[TaskInput],

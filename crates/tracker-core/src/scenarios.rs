@@ -124,7 +124,7 @@ fn an_invalid_batch_writes_nothing() {
 }
 
 #[test]
-fn sliding_limit_warns_at_seven_hours_and_blocks_past_nine() {
+fn sliding_limit_warns_at_seven_hours_and_saves_past_nine() {
     let tracker = open_tracker();
     assert!(matches!(
         tracker
@@ -160,13 +160,16 @@ fn sliding_limit_warns_at_seven_hours_and_blocks_past_nine() {
         tracker.save_tasks(&[task("Base", "500")], true).unwrap(),
         SaveOutcome::Saved(_)
     ));
-    let blocked = tracker.save_tasks(&[task("Too much", "41")], true).unwrap();
-    let SaveOutcome::Blocked(limit) = blocked else {
-        panic!("541 should block even when acknowledged");
+    let saved = tracker.save_tasks(&[task("Too much", "41")], false).unwrap();
+    let SaveOutcome::Saved(_) = saved else {
+        panic!("541 should save and stay visible as over nine hours");
     };
-    assert_eq!(limit.projected_total, 541);
-    assert_eq!(limit.overage_minutes, 1);
-    assert_eq!(tracker.history(clock_at(12, 0).today).unwrap().len(), 1);
+    assert_eq!(tracker.day_summary(clock_at(12, 0).today).unwrap().total_minutes, 541);
+    assert_eq!(
+        tracker.day_summary(clock_at(12, 0).today).unwrap().band.headline(),
+        Some("9-hour limit exceeded")
+    );
+    assert_eq!(tracker.history(clock_at(12, 0).today).unwrap().len(), 2);
 }
 
 #[test]
@@ -178,23 +181,18 @@ fn editing_minutes_uses_the_same_limit() {
     else {
         panic!("saved");
     };
-    let blocked = tracker
+    let raised = tracker
         .edit_entry(
             &entries[0].entry_id,
             &edit("Campaign_A", "Facebook", "541", "QA"),
-            true,
+            false,
         )
         .unwrap();
-    assert!(matches!(blocked, EditOutcome::Blocked(_)));
-    assert_eq!(
-        tracker
-            .database()
-            .get_entry(&entries[0].entry_id)
-            .unwrap()
-            .unwrap()
-            .minutes,
-        500
-    );
+    let EditOutcome::Saved(raised) = raised else {
+        panic!("an edit past nine hours should save");
+    };
+    assert_eq!(raised.minutes, 541);
+    assert_eq!(raised.sync_status, SyncStatus::Queued);
 
     let warned = tracker
         .edit_entry(
@@ -222,7 +220,7 @@ fn editing_minutes_uses_the_same_limit() {
 }
 
 #[test]
-fn a_day_already_over_nine_hours_blocks_only_added_minutes() {
+fn a_day_already_over_nine_hours_still_accepts_more_work() {
     let db = Database::open_in_memory().unwrap();
     let today = clock_at(12, 0).today;
     let now = clock_at(12, 0).now;
@@ -240,9 +238,9 @@ fn a_day_already_over_nine_hours_blocks_only_added_minutes() {
         .unwrap();
     assert!(matches!(unchanged, EditOutcome::Saved(_)));
 
-    let added = tracker.save_tasks(&[task("More", "1")], true).unwrap();
-    assert!(matches!(added, SaveOutcome::Blocked(_)));
-    assert_eq!(tracker.day_summary(today).unwrap().total_minutes, 600);
+    let added = tracker.save_tasks(&[task("More", "1")], false).unwrap();
+    assert!(matches!(added, SaveOutcome::Saved(_)));
+    assert_eq!(tracker.day_summary(today).unwrap().total_minutes, 601);
     assert_eq!(
         tracker.day_summary(today).unwrap().band.headline(),
         Some("9-hour limit exceeded")

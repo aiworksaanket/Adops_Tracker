@@ -45,11 +45,13 @@ pub use daily_limit::{
 };
 pub use db::{Database, PendingWrite};
 pub use eod::{eod_subject, render_eod, EodDraft};
-pub use error::Error;
+pub use error::{is_sheet_quota, Error};
 pub use google_sheets::GoogleSheet;
 pub use launch::launch_needs_settings;
 pub use model::{Entry, Platform, PreEdit, SyncStatus, TaskType, COMPLETED_STATUS};
-pub use month_tabs::{ensure_work_month_tabs, sync_after_month_tabs};
+pub use month_tabs::{
+    ensure_work_month_tabs, sync_after_month_tabs, MonthTabCheck, MonthTabGate,
+};
 pub use outcome::{EditOutcome, SaveOutcome};
 pub use paths::AppPaths;
 pub use sheet::{

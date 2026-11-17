@@ -1,6 +1,8 @@
+use std::time::{Duration, Instant};
+
 use chrono::{Datelike, NaiveDate};
 
-use crate::error::Error;
+use crate::error::{Error, GOOGLE_UNREACHABLE};
 use crate::sheet::{
     associate_label, find_associate_tab, month_abbrev, new_month_tab_name, previous_month,
     SHORT_TAB_YEAR,
@@ -18,19 +20,86 @@ pub fn month_tab_title(associate: &str, work_date: NaiveDate) -> String {
     }
 }
 
+/// How often a failed month-tab read may call Google again.
+const MONTH_TAB_RETRY: Duration = Duration::from_secs(60);
+
+/// One sheet-tab read per check. A successful check is kept for the work month.
+#[derive(Debug, Default)]
+pub struct MonthTabGate {
+    ready: Option<(String, i32, u32)>,
+    retry_at: Option<Instant>,
+}
+
+/// Whether this sync pass should list sheet tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonthTabCheck {
+    /// Tabs for this associate and work month were already confirmed.
+    Ready,
+    /// The last check failed recently. Do not call Google yet.
+    Waiting,
+    /// List the tabs once and create any that are missing.
+    Check,
+}
+
+impl MonthTabGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn begin(&self, associate: &str, work_date: NaiveDate, now: Instant) -> MonthTabCheck {
+        if self.ready.as_ref() == Some(&month_key(associate, work_date)) {
+            return MonthTabCheck::Ready;
+        }
+        if self.retry_at.is_some_and(|at| now < at) {
+            return MonthTabCheck::Waiting;
+        }
+        MonthTabCheck::Check
+    }
+
+    pub fn record(
+        &mut self,
+        associate: &str,
+        work_date: NaiveDate,
+        notice: Option<&str>,
+        now: Instant,
+    ) {
+        if notice.is_some_and(is_month_tab_notice) {
+            self.ready = None;
+            self.retry_at = Some(now + MONTH_TAB_RETRY);
+            return;
+        }
+        if notice.is_some_and(is_connection_notice) {
+            self.ready = None;
+            self.retry_at = None;
+            return;
+        }
+        self.ready = Some(month_key(associate, work_date));
+        self.retry_at = None;
+    }
+}
+
+fn month_key(associate: &str, work_date: NaiveDate) -> (String, i32, u32) {
+    (
+        associate.trim().to_ascii_lowercase(),
+        work_date.year(),
+        work_date.month(),
+    )
+}
+
 /// Create missing tabs for the work month. Existing tabs are not opened for writing.
 ///
-/// `Ok` lists only tabs this call created. A hard failure leaves every saved task queued.
+/// The tab list is read once. `Ok` lists only tabs this call created. A hard failure
+/// leaves every saved task queued.
 pub fn ensure_work_month_tabs(
     sheet: &mut impl SheetPort,
     current_user: &str,
     work_date: NaiveDate,
 ) -> Result<Vec<String>, Error> {
     let previous = previous_month(work_date);
+    let mut titles = sheet.tab_titles().map_err(check_error)?;
+    let names = associate_names(&titles, current_user, previous);
     let mut created = Vec::new();
-    let associates = associates(sheet, current_user, previous)?;
-    for name in associates {
-        let titles = sheet.tab_titles().map_err(check_error)?;
+    for name in names {
         if find_associate_tab(&titles, &name, work_date).is_some() {
             continue;
         }
@@ -52,7 +121,6 @@ pub fn ensure_work_month_tabs(
             name.clone()
         };
         let new_title = month_tab_title(&title_name, work_date);
-        let titles = sheet.tab_titles().map_err(check_error)?;
         if find_associate_tab(&titles, &name, work_date).is_some() {
             continue;
         }
@@ -60,9 +128,15 @@ pub fn ensure_work_month_tabs(
         match sheet.duplicate_month_tab_at(&source, &new_title, Some(index)) {
             Ok(()) => {
                 eprintln!("Created month tab {new_title}");
+                let at = index.min(titles.len());
+                titles.insert(at, new_title.clone());
                 created.push(new_title);
             }
-            Err(error) if already_exists(&error) => {}
+            Err(error) if already_exists(&error) => {
+                if !titles.iter().any(|title| title == &new_title) {
+                    titles.push(new_title);
+                }
+            }
             Err(error) => return Err(tab_error(&new_title, &error)),
         }
     }
@@ -83,17 +157,20 @@ pub fn sync_after_month_tabs(
         return Ok(true);
     }
     let outcomes = flush_pending(db, sheet, now)?;
+    let reported = outcomes.iter().any(|item| item.notice().is_some());
+    if !reported {
+        if let Some(notice) = db.sync_notice()? {
+            if is_connection_notice(&notice) || is_month_tab_notice(&notice) {
+                db.set_sync_notice(None)?;
+            }
+        }
+    }
     Ok(!outcomes.is_empty())
 }
 
-fn associates(
-    sheet: &mut impl SheetPort,
-    current_user: &str,
-    previous: NaiveDate,
-) -> Result<Vec<String>, Error> {
-    let titles = sheet.tab_titles().map_err(check_error)?;
+fn associate_names(titles: &[String], current_user: &str, previous: NaiveDate) -> Vec<String> {
     let mut names = Vec::new();
-    for title in &titles {
+    for title in titles {
         let Some(name) = associate_label(title) else {
             continue;
         };
@@ -109,7 +186,7 @@ fn associates(
     if !current.is_empty() && !names.iter().any(|name| same_name(name, current)) {
         names.push(current.to_string());
     }
-    Ok(names)
+    names
 }
 
 fn next_tab_index(titles: &[String], previous: NaiveDate, current: NaiveDate) -> usize {
@@ -140,10 +217,27 @@ fn same_name(left: &str, right: &str) -> bool {
 
 fn check_error(error: Error) -> Error {
     let text = error.to_string();
+    if is_connection_notice(&text) {
+        return Error::Sheet(GOOGLE_UNREACHABLE.into());
+    }
     let detail = first_line(&text);
     Error::Sheet(format!(
         "Month tabs could not be checked. {detail} These entries stay queued."
     ))
+}
+
+fn is_month_tab_notice(text: &str) -> bool {
+    text.contains("Month tabs could not be checked")
+        || (text.contains("could not be created") && text.contains("These entries stay queued"))
+}
+
+fn is_connection_notice(text: &str) -> bool {
+    text.contains("Google could not be reached")
+        || text.contains("sign-in request did not complete")
+        || text.contains("sign-in response could not be read")
+        || text.contains("sheet could not be read")
+        || text.contains("sheet response could not be read")
+        || text.contains("sheet connection could not be opened")
 }
 
 fn tab_error(title: &str, error: &Error) -> Error {
@@ -182,7 +276,9 @@ mod tests {
         calls: Vec<(String, String, Option<usize>)>,
         race: Vec<String>,
         fail: Option<String>,
+        list_error: Option<String>,
         writes: usize,
+        lists: usize,
     }
 
     impl FakeSheet {
@@ -192,13 +288,19 @@ mod tests {
                 calls: Vec::new(),
                 race: Vec::new(),
                 fail: None,
+                list_error: None,
                 writes: 0,
+                lists: 0,
             }
         }
     }
 
     impl SheetPort for FakeSheet {
         fn tab_titles(&mut self) -> Result<Vec<String>, Error> {
+            self.lists += 1;
+            if let Some(message) = self.list_error.clone() {
+                return Err(Error::Sheet(message));
+            }
             Ok(self.titles.clone())
         }
         fn read_grid(&mut self, _: &str) -> Result<Vec<Vec<String>>, Error> {
@@ -296,6 +398,7 @@ mod tests {
             .calls
             .iter()
             .any(|(source, title, _)| source == "Himanshu - Oct" && title == "Himanshu - Nov"));
+        assert_eq!(sheet.lists, 1);
     }
 
     #[test]
@@ -322,6 +425,7 @@ mod tests {
         let created = ensure_work_month_tabs(&mut sheet, "Sanket", november()).unwrap();
         assert!(created.is_empty());
         assert!(sheet.calls.is_empty());
+        assert_eq!(sheet.lists, 1);
     }
 
     #[test]
@@ -419,5 +523,99 @@ mod tests {
         assert!(!notice.contains('\n'));
         let entry = tracker.history(november()).unwrap();
         assert_eq!(entry[0].sync_status, SyncStatus::Queued);
+    }
+
+    #[test]
+    fn a_google_connection_failure_is_not_a_month_tab_error_and_clears_when_the_check_works() {
+        let db = crate::Database::open_in_memory().unwrap();
+        db.set_associate_name("Sanket").unwrap();
+        let mut sheet = FakeSheet::new(&["Sanket - Oct"]);
+        sheet.list_error = Some("The Google sign-in request did not complete.".into());
+        let changed = sync_after_month_tabs(
+            &db,
+            &mut sheet,
+            "Sanket",
+            november(),
+            Utc.with_ymd_and_hms(2026, 11, 2, 16, 0, 0).unwrap(),
+        )
+        .unwrap();
+        assert!(changed);
+        let notice = db.sync_notice().unwrap().unwrap();
+        assert_eq!(notice, GOOGLE_UNREACHABLE);
+        assert!(!notice.contains("Month tabs"));
+        assert!(!notice.contains("sign-in"));
+        assert_eq!(db.queued_count().unwrap(), 0);
+        sheet.list_error = None;
+        sheet.titles = vec!["Sanket - Nov".into()];
+        let changed = sync_after_month_tabs(
+            &db,
+            &mut sheet,
+            "Sanket",
+            november(),
+            Utc.with_ymd_and_hms(2026, 11, 2, 16, 1, 0).unwrap(),
+        )
+        .unwrap();
+        assert!(!changed);
+        assert!(db.sync_notice().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_quota_failure_keeps_the_queue_and_clears_after_one_later_check() {
+        let db = Database::open_in_memory().unwrap();
+        db.set_associate_name("Sanket").unwrap();
+        let mut sheet = FakeSheet::new(&["Sanket - Oct"]);
+        sheet.list_error = Some(
+            "Quota exceeded for quota metric 'Read requests' and limit 'Read requests per minute per user' of service 'sheets.googleapis.com'."
+                .into(),
+        );
+        let changed = sync_after_month_tabs(
+            &db,
+            &mut sheet,
+            "Sanket",
+            november(),
+            Utc.with_ymd_and_hms(2026, 11, 2, 16, 0, 0).unwrap(),
+        )
+        .unwrap();
+        assert!(changed);
+        assert_eq!(db.queued_count().unwrap(), 0);
+        assert_eq!(sheet.writes, 0);
+        let notice = db.sync_notice().unwrap().unwrap();
+        assert!(notice.contains("Month tabs could not be checked."));
+        assert!(notice.contains("Quota exceeded"));
+        assert!(notice.contains("These entries stay queued."));
+        sheet.list_error = None;
+        sheet.titles = vec!["Sanket - Nov".into()];
+        let changed = sync_after_month_tabs(
+            &db,
+            &mut sheet,
+            "Sanket",
+            november(),
+            Utc.with_ymd_and_hms(2026, 11, 2, 16, 1, 0).unwrap(),
+        )
+        .unwrap();
+        assert!(!changed);
+        assert!(db.sync_notice().unwrap().is_none());
+        assert_eq!(sheet.lists, 2);
+    }
+
+    #[test]
+    fn a_confirmed_month_is_not_listed_again_until_the_wait_ends() {
+        let mut gate = MonthTabGate::new();
+        let now = Instant::now();
+        assert_eq!(gate.begin("Sanket", november(), now), MonthTabCheck::Check);
+        gate.record("Sanket", november(), None, now);
+        assert_eq!(gate.begin("Sanket", november(), now), MonthTabCheck::Ready);
+        let december = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        assert_eq!(gate.begin("Sanket", december, now), MonthTabCheck::Check);
+        let quota = "Month tabs could not be checked. Quota exceeded. These entries stay queued.";
+        gate.record("Sanket", december, Some(quota), now);
+        assert_eq!(
+            gate.begin("Sanket", december, now + Duration::from_secs(30)),
+            MonthTabCheck::Waiting
+        );
+        assert_eq!(
+            gate.begin("Sanket", december, now + Duration::from_secs(60)),
+            MonthTabCheck::Check
+        );
     }
 }

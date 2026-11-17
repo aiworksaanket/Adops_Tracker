@@ -13,6 +13,19 @@ use crate::sheet::{
 pub trait SheetPort {
     fn tab_titles(&mut self) -> Result<Vec<String>, Error>;
     fn read_grid(&mut self, title: &str) -> Result<Vec<Vec<String>>, Error>;
+    /// Column L for each title. One sheet call can cover the whole list.
+    fn read_entry_id_columns(&mut self, titles: &[String]) -> Result<Vec<(String, Vec<String>)>, Error> {
+        let mut columns = Vec::with_capacity(titles.len());
+        for title in titles {
+            let grid = self.read_grid(title)?;
+            let ids = grid
+                .into_iter()
+                .map(|row| row.get(11).cloned().unwrap_or_default())
+                .collect();
+            columns.push((title.clone(), ids));
+        }
+        Ok(columns)
+    }
     fn insert_row(
         &mut self,
         title: &str,
@@ -375,13 +388,14 @@ fn ensure_destination(sheet: &mut impl SheetPort, entry: &Entry) -> Result<Strin
 }
 
 fn locate(sheet: &mut impl SheetPort, entry: &Entry) -> Result<Vec<Hit>, Error> {
+    let titles = sheet
+        .tab_titles()?
+        .into_iter()
+        .filter(|title| same_associate_tab(title, &entry.associate))
+        .collect::<Vec<_>>();
     let mut hits = Vec::new();
-    for title in sheet.tab_titles()? {
-        if !same_associate_tab(&title, &entry.associate) {
-            continue;
-        }
-        let grid = sheet.read_grid(&title)?;
-        for sheet_row in entry_id_rows(&grid, &entry.entry_id) {
+    for (title, ids) in sheet.read_entry_id_columns(&titles)? {
+        for sheet_row in entry_id_rows_in_column(&ids, &entry.entry_id) {
             hits.push(Hit {
                 title: title.clone(),
                 sheet_row,
@@ -539,11 +553,11 @@ fn display_row(cells: &[SheetCell; 12]) -> Vec<String> {
     cells.iter().map(|cell| cell.display.clone()).collect()
 }
 
-fn entry_id_rows(grid: &[Vec<String>], entry_id: &str) -> Vec<i64> {
-    grid.iter()
+fn entry_id_rows_in_column(ids: &[String], entry_id: &str) -> Vec<i64> {
+    ids.iter()
         .enumerate()
-        .filter_map(|(index, row)| {
-            if cell(row, 11) == entry_id {
+        .filter_map(|(index, cell)| {
+            if cell.trim() == entry_id {
                 i64::try_from(index).ok().map(|index| index + 1)
             } else {
                 None

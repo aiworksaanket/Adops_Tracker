@@ -1,5 +1,8 @@
 use std::fmt;
 
+/// Shown when the token or sheet call never gets a response. Not a sign-in or month-tab failure.
+pub const GOOGLE_UNREACHABLE: &str = "Google could not be reached. Saved tasks stay on this PC and will sync when the connection works.";
+
 /// Failures a person can be shown. Display text never includes key material.
 #[derive(Debug)]
 pub enum Error {
@@ -95,5 +98,30 @@ impl From<rusqlite::Error> for Error {
 impl From<std::io::Error> for Error {
     fn from(value: std::io::Error) -> Self {
         Error::Io(value)
+    }
+}
+
+/// Google Sheets read or write quota. These calls must stop until the minute resets.
+pub fn is_sheet_quota(message: &str) -> bool {
+    let folded = message.to_ascii_lowercase();
+    folded.contains("quota exceeded")
+        || folded.contains("rate limit exceeded")
+        || folded.contains("ratelimitexceeded")
+        || folded.contains("resource_exhausted")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_messages_are_recognized() {
+        assert!(is_sheet_quota(
+            "Quota exceeded for quota metric 'Read requests' and limit 'Read requests per minute per user'"
+        ));
+        assert!(is_sheet_quota(
+            "Quota exceeded for quota metric 'Write requests' and limit 'Write requests per minute per user'"
+        ));
+        assert!(!is_sheet_quota("The sheet row number is not valid."));
     }
 }

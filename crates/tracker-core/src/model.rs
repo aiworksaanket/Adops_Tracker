@@ -65,6 +65,8 @@ pub enum TaskType {
     Reporting,
     Operations,
     Optimization,
+    CampaignTrafficking,
+    CampaignQa,
 }
 
 impl TaskType {
@@ -80,6 +82,8 @@ impl TaskType {
             TaskType::Reporting => "Reporting",
             TaskType::Operations => "Operations",
             TaskType::Optimization => "Optimization",
+            TaskType::CampaignTrafficking => "Campaign Trafficking",
+            TaskType::CampaignQa => "Campaign QA",
         }
     }
 
@@ -87,7 +91,7 @@ impl TaskType {
         Self::all().into_iter().find(|item| item.as_str() == value)
     }
 
-    pub fn all() -> [Self; 10] {
+    pub fn all() -> [Self; 12] {
         [
             TaskType::ClientCall,
             TaskType::Trafficking,
@@ -99,6 +103,8 @@ impl TaskType {
             TaskType::Reporting,
             TaskType::Operations,
             TaskType::Optimization,
+            TaskType::CampaignTrafficking,
+            TaskType::CampaignQa,
         ]
     }
 }
@@ -197,6 +203,8 @@ mod tests {
                 "Reporting",
                 "Operations",
                 "Optimization",
+                "Campaign Trafficking",
+                "Campaign QA",
             ]
         );
     }

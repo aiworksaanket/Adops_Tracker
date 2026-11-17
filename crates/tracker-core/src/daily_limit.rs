@@ -57,19 +57,16 @@ pub fn band_for_total(total: i64) -> LimitBand {
 
 /// `projected_total` is the day's total after this save.
 ///
-/// A save that would add minutes past 540 is blocked. A save that does not
-/// add minutes is still allowed when the day is already over 540, so a person
-/// can correct an entry without being stuck. The indicator stays on Exceeded.
+/// From 420 through 540 minutes the save asks for confirmation. Past 540 the
+/// day is marked exceeded and the save is still written, including when it
+/// adds minutes. The sheet sync uses that saved row.
 pub fn evaluate_daily_limit(
     current_total: i64,
     new_minutes: i64,
     projected_total: i64,
 ) -> DailyLimitOutcome {
-    let added = projected_total - current_total;
     let band = band_for_total(projected_total);
-    let permission = if projected_total > DAILY_TARGET_MINUTES && added > 0 {
-        SavePermission::Block
-    } else if (DAILY_WARNING_MINUTES..=DAILY_TARGET_MINUTES).contains(&projected_total) {
+    let permission = if (DAILY_WARNING_MINUTES..=DAILY_TARGET_MINUTES).contains(&projected_total) {
         SavePermission::Warn
     } else {
         SavePermission::Allow
@@ -112,17 +109,17 @@ mod tests {
     }
 
     #[test]
-    fn over_nine_hours_blocks_when_the_save_adds_minutes() {
+    fn over_nine_hours_is_shown_and_the_save_is_allowed() {
         let outcome = evaluate_daily_limit(500, 41, 541);
         assert_eq!(outcome.band, LimitBand::Exceeded);
-        assert_eq!(outcome.permission, SavePermission::Block);
+        assert_eq!(outcome.permission, SavePermission::Allow);
         assert_eq!(outcome.overage_minutes, 1);
         assert_eq!(outcome.remaining_minutes, 0);
         assert_eq!(outcome.band.headline(), Some("9-hour limit exceeded"));
     }
 
     #[test]
-    fn already_over_nine_hours_allows_a_save_that_does_not_add_minutes() {
+    fn already_over_nine_hours_still_allows_more_minutes() {
         let reduced = evaluate_daily_limit(600, 20, 590);
         assert_eq!(reduced.band, LimitBand::Exceeded);
         assert_eq!(reduced.permission, SavePermission::Allow);
@@ -131,6 +128,8 @@ mod tests {
         assert_eq!(unchanged.permission, SavePermission::Allow);
 
         let increased = evaluate_daily_limit(600, 40, 610);
-        assert_eq!(increased.permission, SavePermission::Block);
+        assert_eq!(increased.band, LimitBand::Exceeded);
+        assert_eq!(increased.permission, SavePermission::Allow);
+        assert_eq!(increased.overage_minutes, 70);
     }
 }

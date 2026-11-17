@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use chrono::{DateTime, Utc};
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use serde::Deserialize;
@@ -5,7 +7,7 @@ use serde_json::json;
 use zeroize::Zeroizing;
 
 use crate::auth::SHEET_SHARE_INSTRUCTIONS;
-use crate::error::Error;
+use crate::error::{Error, GOOGLE_UNREACHABLE};
 use crate::sheet::{
     find_footer_row, is_associate_month_tab, month_clear_plan, RowTemplate, SheetCell,
     ENTRY_ID_HEADER, MINS_COLUMN_INDEX, TEST_SPREADSHEET_ID,
@@ -22,6 +24,19 @@ pub struct GoogleSheet {
     private_key: Zeroizing<String>,
     http: reqwest::blocking::Client,
     token: Option<AccessToken>,
+    /// One metadata read serves every tab title and sheet id in this pass.
+    tabs: Option<Vec<SheetTab>>,
+    grids: HashMap<String, Vec<Vec<String>>>,
+    formula_grids: HashMap<String, Vec<Vec<String>>>,
+    entry_ids: HashMap<String, Vec<String>>,
+    templates: HashMap<String, RowTemplate>,
+    /// Tabs whose Entry ID header and hidden column were already prepared.
+    layout_ready: HashSet<String>,
+}
+
+struct SheetTab {
+    id: i64,
+    title: String,
 }
 
 impl std::fmt::Debug for GoogleSheet {
@@ -65,11 +80,57 @@ impl GoogleSheet {
             email: account.client_email,
             private_key: Zeroizing::new(account.private_key),
             http: reqwest::blocking::Client::builder()
-                .timeout(std::time::Duration::from_secs(30))
+                .timeout(std::time::Duration::from_secs(15))
                 .build()
                 .map_err(|_| Error::Sheet("The sheet connection could not be opened.".into()))?,
             token: None,
+            tabs: None,
+            grids: HashMap::new(),
+            formula_grids: HashMap::new(),
+            entry_ids: HashMap::new(),
+            templates: HashMap::new(),
+            layout_ready: HashSet::new(),
         })
+    }
+
+    fn load_tabs(&mut self) -> Result<(), Error> {
+        if self.tabs.is_some() {
+            return Ok(());
+        }
+        #[derive(Deserialize)]
+        struct Meta {
+            sheets: Vec<SheetMeta>,
+        }
+        #[derive(Deserialize)]
+        struct SheetMeta {
+            properties: Props,
+        }
+        #[derive(Deserialize)]
+        struct Props {
+            #[serde(rename = "sheetId")]
+            sheet_id: i64,
+            title: String,
+        }
+        let meta: Meta = self.get_json(&format!(
+            "https://sheets.googleapis.com/v4/spreadsheets/{}?fields=sheets.properties(sheetId,title)",
+            self.spreadsheet_id
+        ))?;
+        self.tabs = Some(
+            meta.sheets
+                .into_iter()
+                .map(|sheet| SheetTab {
+                    id: sheet.properties.sheet_id,
+                    title: sheet.properties.title,
+                })
+                .collect(),
+        );
+        Ok(())
+    }
+
+    fn forget_rows(&mut self, title: &str) {
+        self.grids.remove(title);
+        self.formula_grids.remove(title);
+        self.entry_ids.remove(title);
     }
 
     fn token(&mut self) -> Result<&str, Error> {
@@ -108,7 +169,7 @@ impl GoogleSheet {
                 ("assertion", assertion.as_str()),
             ])
             .send()
-            .map_err(|_| Error::Sheet("The Google sign-in request did not complete.".into()))?;
+            .map_err(|_| Error::Sheet(GOOGLE_UNREACHABLE.into()))?;
         let status = response.status().as_u16();
         let body = response
             .text()
@@ -130,28 +191,10 @@ impl GoogleSheet {
     }
 
     fn sheet_id(&mut self, title: &str) -> Result<i64, Error> {
-        #[derive(Deserialize)]
-        struct Meta {
-            sheets: Vec<SheetMeta>,
-        }
-        #[derive(Deserialize)]
-        struct SheetMeta {
-            properties: Props,
-        }
-        #[derive(Deserialize)]
-        struct Props {
-            #[serde(rename = "sheetId")]
-            sheet_id: i64,
-            title: String,
-        }
-        let meta: Meta = self.get_json(&format!(
-            "https://sheets.googleapis.com/v4/spreadsheets/{}?fields=sheets.properties(sheetId,title)",
-            self.spreadsheet_id
-        ))?;
-        meta.sheets
-            .into_iter()
-            .find(|sheet| sheet.properties.title == title)
-            .map(|sheet| sheet.properties.sheet_id)
+        self.load_tabs()?;
+        self.tabs
+            .as_ref()
+            .and_then(|tabs| tabs.iter().find(|tab| tab.title == title).map(|tab| tab.id))
             .ok_or_else(|| Error::Sheet(format!("{title} is not in the sheet.")))
     }
 
@@ -178,8 +221,13 @@ impl GoogleSheet {
         self.rendered_values(range, "FORMATTED_VALUE")
     }
 
-    fn formulas(&mut self, range: &str) -> Result<Vec<Vec<String>>, Error> {
-        self.rendered_values(range, "FORMULA")
+    fn formulas(&mut self, title: &str) -> Result<Vec<Vec<String>>, Error> {
+        if let Some(grid) = self.formula_grids.get(title) {
+            return Ok(grid.clone());
+        }
+        let grid = self.rendered_values(&format!("{title}!A:L"), "FORMULA")?;
+        self.formula_grids.insert(title.to_string(), grid.clone());
+        Ok(grid)
     }
 
     fn rendered_values(
@@ -327,6 +375,7 @@ impl GoogleSheet {
         if let (Some(row), Some(formula)) = (plan.hour_row, plan.hour_formula.as_deref()) {
             self.write_formula(title, row, formula)?;
         }
+        self.forget_rows(title);
         Ok(())
     }
 
@@ -350,6 +399,7 @@ impl GoogleSheet {
             .map_err(|_| Error::Sheet("The sheet update did not complete.".into()))?;
         let status = response.status().as_u16();
         if status == 200 {
+            self.formula_grids.remove(title);
             return Ok(());
         }
         let body = response.text().unwrap_or_default();
@@ -433,37 +483,100 @@ impl GoogleSheet {
                 }
             }));
         }
+        self.templates.remove(to);
         self.batch(json!({ "requests": requests }))
+    }
+
+    fn batch_entry_ids(&mut self, titles: &[String]) -> Result<Vec<(String, Vec<String>)>, Error> {
+        if titles.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut url = format!(
+            "https://sheets.googleapis.com/v4/spreadsheets/{}/values:batchGet?majorDimension=ROWS",
+            self.spreadsheet_id
+        );
+        for title in titles {
+            let raw = quoted(&format!("{title}!L:L"));
+            let range = urlencoding::encode(&raw);
+            url.push_str("&ranges=");
+            url.push_str(&range);
+        }
+        #[derive(Deserialize)]
+        struct ValueRange {
+            #[serde(default)]
+            values: Vec<Vec<serde_json::Value>>,
+        }
+        #[derive(Deserialize)]
+        struct Batch {
+            #[serde(default, rename = "valueRanges")]
+            value_ranges: Vec<ValueRange>,
+        }
+        let parsed: Batch = self.get_json(&url)?;
+        if parsed.value_ranges.len() != titles.len() {
+            return Err(Error::Sheet(
+                "The sheet did not return every Entry ID column.".into(),
+            ));
+        }
+        let mut columns = Vec::with_capacity(titles.len());
+        for (title, range) in titles.iter().zip(parsed.value_ranges) {
+            let ids = range
+                .values
+                .into_iter()
+                .map(|row| row.first().map(json_cell).unwrap_or_default())
+                .collect::<Vec<_>>();
+            self.entry_ids.insert(title.clone(), ids.clone());
+            columns.push((title.clone(), ids));
+        }
+        Ok(columns)
     }
 }
 
 impl SheetPort for GoogleSheet {
     fn tab_titles(&mut self) -> Result<Vec<String>, Error> {
-        #[derive(Deserialize)]
-        struct Meta {
-            sheets: Vec<SheetMeta>,
+        self.load_tabs()?;
+        Ok(self
+            .tabs
+            .as_ref()
+            .map(|tabs| tabs.iter().map(|tab| tab.title.clone()).collect())
+            .unwrap_or_default())
+    }
+
+    fn read_entry_id_columns(&mut self, titles: &[String]) -> Result<Vec<(String, Vec<String>)>, Error> {
+        let mut ready = Vec::new();
+        let mut missing = Vec::new();
+        for title in titles {
+            if let Some(ids) = self.entry_ids.get(title) {
+                ready.push((title.clone(), ids.clone()));
+            } else if let Some(grid) = self.grids.get(title) {
+                let ids = grid
+                    .iter()
+                    .map(|row| row.get(11).cloned().unwrap_or_default())
+                    .collect::<Vec<_>>();
+                self.entry_ids.insert(title.clone(), ids.clone());
+                ready.push((title.clone(), ids));
+            } else {
+                missing.push(title.clone());
+            }
         }
-        #[derive(Deserialize)]
-        struct SheetMeta {
-            properties: Props,
+        for chunk in missing.chunks(20) {
+            ready.extend(self.batch_entry_ids(chunk)?);
         }
-        #[derive(Deserialize)]
-        struct Props {
-            title: String,
-        }
-        let meta: Meta = self.get_json(&format!(
-            "https://sheets.googleapis.com/v4/spreadsheets/{}?fields=sheets.properties.title",
-            self.spreadsheet_id
-        ))?;
-        Ok(meta
-            .sheets
-            .into_iter()
-            .map(|sheet| sheet.properties.title)
-            .collect())
+        Ok(ready)
     }
 
     fn read_grid(&mut self, title: &str) -> Result<Vec<Vec<String>>, Error> {
-        self.values(&format!("{title}!A:L"))
+        if let Some(grid) = self.grids.get(title) {
+            return Ok(grid.clone());
+        }
+        let grid = self.values(&format!("{title}!A:L"))?;
+        self.entry_ids.insert(
+            title.to_string(),
+            grid.iter()
+                .map(|row| row.get(11).cloned().unwrap_or_default())
+                .collect(),
+        );
+        self.grids.insert(title.to_string(), grid.clone());
+        Ok(grid)
     }
 
     fn insert_row(
@@ -474,6 +587,7 @@ impl SheetPort for GoogleSheet {
     ) -> Result<(), Error> {
         let sheet_id = self.sheet_id(title)?;
         let start = i64::try_from(index).map_err(|_| Error::InvalidSheetRow)?;
+        self.forget_rows(title);
         self.batch(json!({ "requests": insert_requests(sheet_id, start) }))?;
         let row_number = start + 1;
         self.write_user_entered(title, row_number, &values)
@@ -485,7 +599,7 @@ impl SheetPort for GoogleSheet {
     }
 
     fn repair_totals(&mut self, title: &str, written_row: i64) -> Result<(), Error> {
-        let grid = self.formulas(&format!("{title}!A:L"))?;
+        let grid = self.formulas(title)?;
         let Some(footer) = find_footer_row(&grid) else {
             return Ok(());
         };
@@ -522,6 +636,7 @@ impl SheetPort for GoogleSheet {
     fn delete_row(&mut self, title: &str, index: usize) -> Result<(), Error> {
         let sheet_id = self.sheet_id(title)?;
         let start = i64::try_from(index).map_err(|_| Error::InvalidSheetRow)?;
+        self.forget_rows(title);
         self.batch(json!({
             "requests": [{
                 "deleteDimension": {
@@ -543,10 +658,14 @@ impl SheetPort for GoogleSheet {
         values: [SheetCell; 12],
     ) -> Result<(), Error> {
         let start = i64::try_from(index).map_err(|_| Error::InvalidSheetRow)?;
+        self.forget_rows(title);
         self.write_user_entered(title, start + 1, &values)
     }
 
     fn hide_entry_id_column(&mut self, title: &str) -> Result<(), Error> {
+        if self.layout_ready.contains(title) {
+            return Ok(());
+        }
         let sheet_id = self.sheet_id(title)?;
         self.batch(json!({
             "requests": [{
@@ -561,10 +680,15 @@ impl SheetPort for GoogleSheet {
                     "fields": "hiddenByUser"
                 }
             }]
-        }))
+        }))?;
+        self.layout_ready.insert(title.to_string());
+        Ok(())
     }
 
     fn ensure_entry_id_header(&mut self, title: &str) -> Result<(), Error> {
+        if self.layout_ready.contains(title) {
+            return Ok(());
+        }
         let current = self.values(&format!("{title}!L1"))?;
         let existing = current
             .first()
@@ -624,6 +748,7 @@ impl SheetPort for GoogleSheet {
         }
         let source_id = self.sheet_id(source_title)?;
         if let Err(error) = self.batch(duplicate_sheet_body(source_id, new_title, index)) {
+            self.tabs = None;
             if already_exists(&error) {
                 return Ok(());
             }
@@ -633,6 +758,8 @@ impl SheetPort for GoogleSheet {
             }
             return Err(error);
         }
+        self.tabs = None;
+        self.forget_rows(new_title);
         self.clear_copied_rows(new_title)
     }
 }

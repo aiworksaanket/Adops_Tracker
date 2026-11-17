@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { currentMonitor, getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import appIconUrl from "../src-tauri/icons/128x128.png";
+import { attachProof } from "./proof/field";
 import "./styles.css";
 
 interface LogEntry {
@@ -62,13 +63,18 @@ type AssociateSave =
   | { kind: "confirm_rename"; name: string; count: number; message: string }
   | { kind: "invalid"; message: string };
 
+type SharedField = "platform" | "minutes" | "taskType" | "notes";
+
 interface Draft {
+  ignored: Set<string>;
   subject: string;
   platform: string;
   minutes: string;
   taskType: string;
   notes: string;
   eodOnly: boolean;
+  /** True when ATAT last wrote this field and the user has not edited it since. */
+  atatOwned: Record<SharedField, boolean>;
 }
 
 interface FieldError {
@@ -102,6 +108,8 @@ if (!root) {
 
 let session: Session | null = null;
 let drafts: Draft[] = [blankDraft()];
+let atatOn = false;
+let applyingAtat = false;
 let pendingFocus: number | null = null;
 let errors: FieldError[] = [];
 let banner: { tone: "warn" | "block" | "error" | "note"; title: string; body: string } | null = null;
@@ -148,7 +156,7 @@ root.innerHTML = `
       </button>
       <div class="brand">
         <img class="app-icon" src="${appIconUrl}" alt="" width="28" height="28" />
-        <h1 id="panel-title">Work Log</h1>
+        <h1 id="panel-title"><span id="panel-title-text">Work Log</span><span class="app-version">${__APP_VERSION__}</span></h1>
       </div>
       <div class="date-pill" id="work-date" data-tauri-drag-region="false" aria-label="Work day">
         <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><rect x="2.25" y="3.25" width="11.5" height="10.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M2.25 6.5h11.5M5 2v2.5M11 2v2.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
@@ -242,7 +250,7 @@ root.innerHTML = `
 `;
 
 const panel = required<HTMLElement>("#panel");
-const panelTitle = required<HTMLElement>("#panel-title");
+const panelTitle = required<HTMLElement>("#panel-title-text");
 const workDate = required<HTMLElement>("#work-date");
 const workDateLabel = required<HTMLElement>("#work-date-label");
 const summary = required<HTMLElement>("#summary");
@@ -419,6 +427,7 @@ function applySubjects(subjects: string[], note: string): void {
   errors = [];
   banner = null;
   importNote = note;
+  atatOn = false;
   drafts = subjects.length === 0 ? [blankDraft()] : subjects.map((subject) => ({ ...blankDraft(), subject }));
   paint();
   focusMinutes();
@@ -895,11 +904,12 @@ function historyEditor(entry: HistoryEntry): HTMLElement {
         field.hidden = checked;
       });
     }),
-    labeledField("Subject line", "subject_line", "text", entry.subject_line),
+    labeledField("Subject line", "subject_line", "text", entry.subject_line, historyIgnore(entry.entry_id, "subject")),
+
     eodDetail(labeledSelect("Platform", "platform", session?.platforms ?? [], entry.platform), entry.eod_only),
     eodDetail(labeledSelect("Task type", "task_type", session?.task_types ?? [], entry.task_type), entry.eod_only),
     eodDetail(labeledField("Minutes", "minutes", "text", entry.minutes > 0 ? String(entry.minutes) : ""), entry.eod_only),
-    labeledField("Notes", "notes", "text", entry.notes),
+    labeledField("Notes", "notes", "text", entry.notes, historyIgnore(entry.entry_id, "notes")),
     labeledField("Date", "work_date", "date", sheetDateToInput(entry.work_date)),
   );
   const row = document.createElement("div");
@@ -920,7 +930,34 @@ function historyEditor(entry: HistoryEntry): HTMLElement {
   return form;
 }
 
-function labeledField(label: string, field: string, type: string, value: string): HTMLLabelElement {
+const historyIgnores = new Map<string, Set<string>>();
+
+function historyIgnore(entryId: string, scope: string): { has(key: string): boolean; add(key: string): void } {
+  const key = `${entryId}:${scope}`;
+  let set = historyIgnores.get(key);
+  if (!set) {
+    set = new Set();
+    historyIgnores.set(key, set);
+  }
+  return set;
+}
+
+function scopedIgnore(set: Set<string>, scope: string): { has(key: string): boolean; add(key: string): void } {
+  return {
+    has: (key) => set.has(`${scope}:${key}`),
+    add: (key) => {
+      set.add(`${scope}:${key}`);
+    },
+  };
+}
+
+function labeledField(
+  label: string,
+  field: string,
+  type: string,
+  value: string,
+  ignored?: { has(key: string): boolean; add(key: string): void },
+): HTMLLabelElement {
   const wrap = document.createElement("label");
   wrap.className = historyErrors.has(field) ? "field invalid" : "field";
   wrap.append(document.createTextNode(label));
@@ -929,6 +966,9 @@ function labeledField(label: string, field: string, type: string, value: string)
   input.dataset.field = field;
   input.value = value;
   wrap.append(input);
+  if (ignored && (field === "subject_line" || field === "notes")) {
+    attachProof(input, field === "notes" ? "notes" : "subject", ignored);
+  }
   const message = historyErrors.get(field);
   if (message) {
     const error = document.createElement("p");
@@ -1240,8 +1280,10 @@ function paintTasks(): void {
       title.textContent = `Task ${index + 1}`;
       const remove = document.createElement("button");
       remove.type = "button";
-      remove.className = "text danger";
-      remove.textContent = "Remove";
+      remove.className = "icon-remove";
+      remove.title = "Remove task";
+      remove.setAttribute("aria-label", "Remove task");
+      remove.append(trashIcon());
       remove.addEventListener("click", () => {
         drafts.splice(index, 1);
         if (drafts.length === 0) {
@@ -1254,7 +1296,7 @@ function paintTasks(): void {
       head.append(title, remove);
       card.append(head);
     }
-    card.append(subjectRow(draft, index), entryFields(draft, index), notesField(draft));
+    card.append(subjectRow(draft, index), entryFields(draft, index), notesField(draft), flagRow(draft, index));
     tasks.append(card);
   });
   if (pendingFocus !== null) {
@@ -1295,7 +1337,11 @@ function paintActions(): void {
   add.className = "text add-task";
   add.append(plusIcon(), document.createTextNode("Add another task"));
   add.addEventListener("click", () => {
-    drafts.push(blankDraft());
+    const draft = blankDraft();
+    if (atatOn && drafts[0]) {
+      copyShared(draft, drafts[0]);
+    }
+    drafts.push(draft);
     pendingFocus = drafts.length - 1;
     banner = null;
     paint();
@@ -1557,6 +1603,7 @@ async function closePanel(gentle = false): Promise<void> {
     banner = null;
     errors = [];
     importNote = "";
+    atatOn = false;
     drafts = [blankDraft()];
     panel.classList.remove("is-closing", "is-success");
     panel.style.removeProperty("opacity");
@@ -1571,11 +1618,22 @@ function subjectRow(draft: Draft, index: number): HTMLElement {
     field("Subject line", "text", draft.subject, "subject_line", index, (value) => {
       draft.subject = value;
     }),
+  );
+  return row;
+}
+
+function flagRow(draft: Draft, index: number): HTMLElement {
+  const row = document.createElement("div");
+  row.className = "flag-row";
+  row.append(
     eodToggle(draft.eodOnly, (checked) => {
       draft.eodOnly = checked;
       paint();
     }),
   );
+  if (index === 0) {
+    row.append(atatToggle());
+  }
   return row;
 }
 
@@ -1640,6 +1698,9 @@ function field(
     }
   });
   wrap.append(caption, input, errorLine(index, key));
+  if (key === "subject_line") {
+    attachProof(input, "subject", scopedIgnore(drafts[index]?.ignored ?? new Set(), "subject"));
+  }
   if (hasError(index, key)) {
     wrap.classList.add("invalid");
   }
@@ -1652,16 +1713,146 @@ function entryFields(draft: Draft, index: number): HTMLElement {
   row.hidden = draft.eodOnly;
   row.append(
     selectField("Platform", draft.platform, session?.platforms ?? [], "platform", index, (value) => {
-      draft.platform = value;
+      onSharedEdit(index, "platform", value);
     }),
     field("Minutes", "text", draft.minutes, "minutes", index, (value) => {
-      draft.minutes = value;
+      onSharedEdit(index, "minutes", value);
     }),
     selectField("Task type", draft.taskType, session?.task_types ?? [], "task_type", index, (value) => {
-      draft.taskType = value;
+      onSharedEdit(index, "taskType", value);
     }),
   );
   return row;
+}
+
+function atatToggle(): HTMLElement {
+  const wrap = document.createElement("div");
+  wrap.className = "eod-toggle";
+  const label = document.createElement("label");
+  const input = document.createElement("input");
+  input.type = "checkbox";
+  input.checked = atatOn;
+  input.addEventListener("change", () => {
+    if (input.checked) {
+      enableAtat();
+    } else {
+      disableAtat();
+    }
+    paint();
+  });
+  label.append(input, layersIcon(), document.createTextNode("ATAT"));
+  const info = document.createElement("button");
+  info.type = "button";
+  info.className = "eod-info";
+  info.setAttribute("aria-label", "About ATAT");
+  info.title = "Auto-apply Platform, Minutes, Task Type & Notes to all current tasks.";
+  info.textContent = "i";
+  wrap.append(label, info);
+  return wrap;
+}
+
+function enableAtat(): void {
+  atatOn = true;
+  const source = drafts[0];
+  if (!source) {
+    return;
+  }
+  for (let index = 1; index < drafts.length; index += 1) {
+    copyShared(drafts[index], source);
+  }
+}
+
+function disableAtat(): void {
+  atatOn = false;
+  for (let index = 1; index < drafts.length; index += 1) {
+    const draft = drafts[index];
+    if (draft.atatOwned.platform) {
+      draft.platform = "";
+    }
+    if (draft.atatOwned.minutes) {
+      draft.minutes = "";
+    }
+    if (draft.atatOwned.taskType) {
+      draft.taskType = "";
+    }
+    if (draft.atatOwned.notes) {
+      draft.notes = "";
+    }
+    draft.atatOwned = blankOwned();
+  }
+}
+
+function copyShared(draft: Draft, source: Draft): void {
+  draft.platform = source.platform;
+  draft.minutes = source.minutes;
+  draft.taskType = source.taskType;
+  draft.notes = source.notes;
+  draft.atatOwned = { platform: true, minutes: true, taskType: true, notes: true };
+}
+
+function onSharedEdit(index: number, field: SharedField, value: string): void {
+  const draft = drafts[index];
+  if (!draft) {
+    return;
+  }
+  draft[field] = value;
+  if (applyingAtat) {
+    return;
+  }
+  if (!atatOn || index > 0) {
+    if (index > 0) {
+      draft.atatOwned[field] = false;
+    }
+    return;
+  }
+  for (let next = 1; next < drafts.length; next += 1) {
+    if (!drafts[next].atatOwned[field]) {
+      continue;
+    }
+    drafts[next][field] = value;
+    syncSharedControl(next, field, value);
+  }
+}
+
+function syncSharedControl(index: number, field: SharedField, value: string): void {
+  const card = tasks.querySelectorAll(".card")[index];
+  if (!(card instanceof HTMLElement)) {
+    return;
+  }
+  applyingAtat = true;
+  try {
+    if (field === "notes") {
+      const area = card.querySelector('input[data-field="notes"]');
+      if (area instanceof HTMLInputElement && area.value !== value) {
+        area.value = value;
+        area.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      return;
+    }
+    const key = field === "taskType" ? "task_type" : field;
+    const control = card.querySelector(`[data-field="${key}"]`);
+    if (control instanceof HTMLInputElement || control instanceof HTMLSelectElement) {
+      control.value = value;
+    }
+  } finally {
+    applyingAtat = false;
+  }
+}
+
+function blankOwned(): Record<SharedField, boolean> {
+  return { platform: false, minutes: false, taskType: false, notes: false };
+}
+
+function layersIcon(): SVGSVGElement {
+  return svg(
+    '<path d="M8 2.4 13.2 5.2 8 8 2.8 5.2 8 2.4z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M2.8 8 8 10.8 13.2 8" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/><path d="M2.8 10.6 8 13.4 13.2 10.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>',
+  );
+}
+
+function trashIcon(): SVGSVGElement {
+  return svg(
+    '<path d="M3.2 4.5h9.6M6.2 4.5V3.3h3.6v1.2M4.5 4.5l.5 8.3h6.1l.5-8.3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>',
+  );
 }
 
 function selectField(
@@ -1705,15 +1896,19 @@ function notesField(draft: Draft): HTMLElement {
   wrap.className = "field";
   const caption = document.createElement("span");
   caption.textContent = "Notes";
-  const input = document.createElement("textarea");
+  const input = document.createElement("input");
+  input.type = "text";
+  input.placeholder = "Enter notes...";
   input.value = draft.notes;
+  input.dataset.field = "notes";
+  input.autocomplete = "off";
+  input.spellcheck = false;
   input.addEventListener("input", () => {
-    draft.notes = input.value;
-    growNotes(input);
-    scheduleFit();
+    const index = drafts.indexOf(draft);
+    onSharedEdit(index < 0 ? 0 : index, "notes", input.value);
   });
   wrap.append(caption, input);
-  growNotes(input);
+  attachProof(input, "notes", scopedIgnore(draft.ignored, "notes"));
   return wrap;
 }
 
@@ -1776,14 +1971,6 @@ function focusMinutes(): void {
   if (input instanceof HTMLInputElement) {
     input.focus();
     input.select();
-  }
-}
-
-function growNotes(input: HTMLTextAreaElement): void {
-  input.style.height = "64px";
-  const extra = input.scrollHeight - input.clientHeight;
-  if (extra > 2) {
-    input.style.height = `${Math.min(64 + extra, 140)}px`;
   }
 }
 
@@ -1941,7 +2128,16 @@ function formatMinutes(minutes: number): string {
 }
 
 function blankDraft(): Draft {
-  return { subject: "", platform: "", minutes: "", taskType: "", notes: "", eodOnly: false };
+  return {
+    ignored: new Set(),
+    subject: "",
+    platform: "",
+    minutes: "",
+    taskType: "",
+    notes: "",
+    eodOnly: false,
+    atatOwned: blankOwned(),
+  };
 }
 
 function required<T extends Element>(selector: string): T {

@@ -208,7 +208,7 @@ fn push_campaign_section(
     let mut lines = Vec::new();
     for task in tasks {
         if is_campaign_task(task)
-            && task.task_type == Some(task_type)
+            && in_heading(task, task_type)
             && campaign_platform(task) == Some(platform)
         {
             if lines.is_empty() {
@@ -225,8 +225,19 @@ fn push_campaign_section(
 fn task_in_qa_campaign_section(task: &DisplayTask) -> bool {
     matches!(
         task.task_type,
-        Some(TaskType::Qa | TaskType::PreviewLinkQa)
+        Some(TaskType::Qa | TaskType::PreviewLinkQa | TaskType::CampaignQa)
     )
+}
+
+fn in_heading(task: &DisplayTask, heading: TaskType) -> bool {
+    match heading {
+        TaskType::Qa => task_in_qa_campaign_section(task),
+        TaskType::Trafficking => matches!(
+            task.task_type,
+            Some(TaskType::Trafficking | TaskType::CampaignTrafficking)
+        ),
+        other => task.task_type == Some(other),
+    }
 }
 
 /// Multicultural + QA, Preview Link QA, or Trafficking + a campaign platform, not EOD-only.
@@ -235,7 +246,13 @@ fn is_campaign_task(task: &DisplayTask) -> bool {
         return false;
     }
     match task.task_type {
-        Some(TaskType::Qa | TaskType::Trafficking | TaskType::PreviewLinkQa) => {}
+        Some(
+            TaskType::Qa
+                | TaskType::Trafficking
+                | TaskType::PreviewLinkQa
+                | TaskType::CampaignQa
+                | TaskType::CampaignTrafficking,
+        ) => {}
         _ => return false,
     }
     matches!(task.eod_platform, EodPlatform::Campaign(_))
