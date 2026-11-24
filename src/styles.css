@@ -149,6 +149,7 @@ button:disabled {
 }
 
 .panel {
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100vh;
@@ -966,6 +967,362 @@ button.icon-remove:hover {
   min-width: 0;
   font-size: var(--type-meta);
   font-weight: 500;
+}
+
+.settings-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--type-meta);
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--control);
+  font-size: var(--type-body);
+}
+
+.check-row input {
+  width: 16px;
+  height: 16px;
+  min-height: 16px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.check-row > span {
+  display: inline;
+  margin: 0;
+  color: var(--ink);
+  font-size: var(--type-body);
+  font-weight: 400;
+}
+
+.hours-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink);
+  font-size: var(--type-body);
+}
+
+.hours-row input {
+  width: 64px;
+  height: var(--control);
+  padding: 0 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+  background: var(--field);
+}
+
+.reminder-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.reminder-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.reminder-copy strong {
+  font-size: var(--type-body);
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.reminder-copy span {
+  color: var(--muted);
+  font-size: var(--type-meta);
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.reminder-row .secondary {
+  flex: 0 0 auto;
+  height: 28px;
+  padding: 0 10px;
+}
+
+.view-tabs {
+  display: none;
+  align-items: stretch;
+  gap: 4px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.panel.is-entry .view-tabs,
+.panel.is-reminders .view-tabs {
+  display: flex;
+}
+
+.panel.is-cue .view-tabs,
+.panel.is-cue .stage,
+.panel.is-cue .date-pill,
+.panel.is-cue .header-tools {
+  display: none;
+}
+
+.view-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  margin-bottom: -1px;
+  padding: 0 10px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--type-body);
+  font-weight: 500;
+}
+
+.view-tab.is-selected {
+  border-bottom-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.view-tab:hover {
+  color: var(--ink);
+}
+
+.view-tab.is-selected:hover {
+  color: var(--accent);
+}
+
+.reminders {
+  display: none;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px var(--pad) 16px;
+}
+
+.panel.is-reminders .reminders {
+  display: flex;
+}
+
+.panel.is-reminders .tasks,
+.panel.is-reminders .actions,
+.panel.is-reminders .success {
+  display: none;
+}
+
+.reminders h2 {
+  margin: 0 0 2px;
+  font-size: var(--type-title);
+  font-weight: 600;
+  letter-spacing: -0.011em;
+}
+
+.when {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.when-caption {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.when-caption span {
+  font-size: var(--type-label);
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--muted);
+}
+
+.when-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 168px;
+  gap: 8px;
+}
+
+.when-grid input {
+  min-width: 0;
+  color-scheme: inherit;
+  font-variant-numeric: tabular-nums;
+}
+
+.when-grid input::-webkit-calendar-picker-indicator {
+  margin-left: 4px;
+  opacity: 0.72;
+  cursor: pointer;
+}
+
+.when-grid input::-webkit-datetime-edit {
+  padding: 0;
+}
+
+.when-note {
+  margin: 2px 0 0;
+  color: var(--muted);
+  font-size: var(--type-meta);
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.when-note.is-past {
+  color: var(--warn);
+}
+
+.reminder-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 4px;
+}
+
+.reminder-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--ink);
+  font-size: var(--type-body);
+  font-weight: 600;
+}
+
+.reminder-count svg {
+  color: var(--muted);
+}
+
+.cue {
+  display: none;
+  padding: 8px var(--pad) 16px;
+}
+
+.panel.is-cue .cue {
+  display: block;
+}
+
+.cue[hidden] {
+  display: none;
+}
+
+.cue-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.cue-main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.cue-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cue-card h2,
+.cue-card p {
+  margin: 0;
+}
+
+.cue-card h2 {
+  font-size: var(--type-title);
+  font-weight: 600;
+  letter-spacing: -0.011em;
+  line-height: 1.3;
+}
+
+.cue-card[data-kind="water"] .cue-line,
+.cue-card #cue-detail {
+  color: var(--muted);
+  font-size: var(--type-meta);
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.cue-card[data-kind="reminder"] .cue-line {
+  color: var(--ink);
+  font-size: var(--type-body);
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.cue-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.cue-actions .primary,
+.cue-actions .cue-again {
+  min-width: 72px;
+}
+
+button.cue-again {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  color: var(--accent);
+  background: var(--surface);
+  font-weight: 600;
+}
+
+button.cue-again:hover {
+  background: var(--selected);
+}
+
+.cue-art {
+  display: grid;
+  place-items: center;
+  width: 56px;
+  height: 56px;
+  flex: 0 0 auto;
+}
+
+.cue-character {
+  width: 56px;
+  height: 52px;
+  overflow: visible;
+  color: var(--accent);
+  animation: cue-in 420ms var(--ease) both;
+}
+
+.cue-character .face {
+  fill: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linejoin: round;
+}
+
+.cue-character .feature,
+.cue-character .spark {
+  fill: currentColor;
+}
+
+@keyframes cue-in {
+  from {
+    transform: translateY(6px);
+  }
+  to {
+    transform: translateY(0);
+  }
 }
 
 .panel.is-settings .summary,

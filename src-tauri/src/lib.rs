@@ -1,4 +1,5 @@
 mod commands;
+mod instance;
 #[cfg(debug_assertions)]
 mod dev_config;
 mod state;
@@ -24,6 +25,10 @@ struct PanelOpen {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if !instance::claim_single_instance() {
+        return;
+    }
+    instance::ensure_launch_at_login();
     tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -57,8 +62,7 @@ pub fn run() {
                 window.on_window_event(move |event| match event {
                     WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
-                        remember_position(hidden.app_handle());
-                        let _ = hidden.hide();
+                        commands::hide_panel(hidden.app_handle().clone());
                     }
                     WindowEvent::Resized(size) => {
                         if size.width > 80
@@ -110,6 +114,13 @@ pub fn run() {
                 let _ = app.emit("shortcut-unavailable", ());
             }
             sync_worker::spawn(app.handle().clone());
+            let cue_app = app.handle().clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(15));
+                if let Some(window) = cue_app.get_webview_window("panel") {
+                    let _ = window.emit("cue-tick", ());
+                }
+            });
             if needs_setup {
                 open_settings(app.handle());
             }
@@ -119,6 +130,7 @@ pub fn run() {
             commands::session,
             commands::save_tasks,
             commands::hide_panel,
+            commands::hold_panel,
             commands::save_associate,
             commands::save_connection,
             commands::store_key,
@@ -127,7 +139,9 @@ pub fn run() {
             commands::delete_entry,
             commands::retry_entry,
             commands::end_of_day,
-            commands::copy_text
+            commands::copy_text,
+            instance::launch_at_login,
+            instance::set_launch_at_login
         ])
         .run(tauri::generate_context!())
         .expect("AdOps Work Tracker failed to start");
@@ -213,6 +227,7 @@ fn reveal(
 static PLACED_DEFAULT: AtomicBool = AtomicBool::new(false);
 
 fn show_panel(window: &tauri::WebviewWindow) {
+    instance::release_panel();
     if !PLACED_DEFAULT.swap(true, Ordering::SeqCst) && !saved_state_exists(window) {
         let _ = place_on_right(window);
     }
@@ -246,13 +261,6 @@ fn place_on_right(window: &tauri::WebviewWindow) -> tauri::Result<()> {
     let y = origin.y + ((screen.height as i32 - win.height as i32) / 2).max(margin);
     window.set_position(tauri::PhysicalPosition::new(x.max(origin.x), y))?;
     Ok(())
-}
-
-fn remember_position(app: &tauri::AppHandle) {
-    let _ = tauri_plugin_window_state::AppHandleExt::save_window_state(
-        app,
-        tauri_plugin_window_state::StateFlags::POSITION,
-    );
 }
 
 fn ensure_on_screen(window: &tauri::WebviewWindow) -> tauri::Result<()> {

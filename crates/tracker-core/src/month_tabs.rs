@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{Datelike, NaiveDate};
 
-use crate::error::{Error, GOOGLE_UNREACHABLE};
+use crate::error::{is_sheet_quota, Error, GOOGLE_UNREACHABLE};
 use crate::sheet::{
     associate_label, find_associate_tab, month_abbrev, new_month_tab_name, previous_month,
     SHORT_TAB_YEAR,
@@ -138,6 +138,13 @@ pub fn ensure_work_month_tabs(
                 }
             }
             Err(error) => return Err(tab_error(&new_title, &error)),
+        }
+    }
+    if let Some(title) = find_associate_tab(&titles, current_user, work_date) {
+        if let Err(error) = sheet.collapse_duplicate_entry_ids(title) {
+            if is_sheet_quota(&error.to_string()) {
+                return Err(error);
+            }
         }
     }
     Ok(created)

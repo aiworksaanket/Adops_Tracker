@@ -13,6 +13,8 @@ fn main() {
             "retry_entry",
             "end_of_day",
             "copy_text",
+            "launch_at_login",
+            "set_launch_at_login",
         ]),
     ))
     .expect("failed to run tauri-build");

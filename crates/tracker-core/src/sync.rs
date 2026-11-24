@@ -60,6 +60,10 @@ pub trait SheetPort {
     fn repair_totals(&mut self, _title: &str, _written_row: i64) -> Result<(), Error> {
         Ok(())
     }
+    /// Remove later rows that repeat an Entry ID. The first copy stays.
+    fn collapse_duplicate_entry_ids(&mut self, _title: &str) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +129,9 @@ pub fn flush_pending(
             PendingWrite::Create(entry) | PendingWrite::Update(entry) => entry,
         };
         let entry_id = entry.entry_id.clone();
+        if !db.claim_for_sync(&entry_id, now)? {
+            continue;
+        }
         match sync_entry(sheet, &entry) {
             Ok(outcome) => {
                 apply(db, &outcome, now)?;
@@ -856,6 +863,12 @@ mod tests {
         assert_eq!(tab.rows[0][11], "Entry ID");
         assert_eq!(tab.rows.len(), 5);
 
+        assert!(!db.claim_for_sync(&entry.entry_id, now).unwrap());
+        db.requeue_for_test(&entry.entry_id).unwrap();
+        assert!(db.claim_for_sync(&entry.entry_id, now).unwrap());
+        let held = flush_pending(&db, &mut sheet, now).unwrap();
+        assert!(held.is_empty());
+        assert_eq!(sheet.tab_mut("Sanket - Oct").unwrap().rows.len(), 5);
         db.requeue_for_test(&entry.entry_id).unwrap();
         let second = flush_pending(&db, &mut sheet, now).unwrap();
         assert!(matches!(

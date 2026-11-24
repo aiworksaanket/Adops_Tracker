@@ -14,6 +14,9 @@ use zeroize::Zeroize;
 
 use crate::state::AppState;
 
+#[tauri::command]
+pub fn hold_panel(_held: bool) {}
+
 #[derive(serde::Deserialize)]
 pub struct TaskPayload {
     subject_line: String,
@@ -206,9 +209,32 @@ pub fn save_tasks(
 
 #[tauri::command]
 pub fn hide_panel(app: tauri::AppHandle) {
+    let generation = crate::instance::dismiss_panel();
     let _ = app.save_window_state(StateFlags::POSITION);
-    if let Some(window) = app.get_webview_window("panel") {
-        let _ = window.hide();
+    conceal(&app);
+    std::thread::spawn(move || {
+        // Windows can show the window again while the close click is still finishing.
+        std::thread::sleep(std::time::Duration::from_millis(140));
+        if !crate::instance::panel_still_dismissed(generation) {
+            return;
+        }
+        conceal(&app);
+    });
+}
+
+fn conceal(app: &tauri::AppHandle) {
+    let Some(window) = app.get_webview_window("panel") else {
+        return;
+    };
+    let _ = window.hide();
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+                hwnd.0 as windows_sys::Win32::Foundation::HWND,
+                windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
+            );
+        }
     }
 }
 

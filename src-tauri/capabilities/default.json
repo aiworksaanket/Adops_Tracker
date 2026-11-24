@@ -15,6 +15,7 @@
     "allow-session",
     "allow-save-tasks",
     "allow-hide-panel",
+    "allow-hold-panel",
     "allow-save-associate",
     "allow-save-connection",
     "allow-store-key",
@@ -23,6 +24,8 @@
     "allow-delete-entry",
     "allow-retry-entry",
     "allow-end-of-day",
-    "allow-copy-text"
+    "allow-copy-text",
+    "allow-launch-at-login",
+    "allow-set-launch-at-login"
   ]
 }

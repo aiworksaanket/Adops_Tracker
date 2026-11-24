@@ -13,5 +13,5 @@
     "noUnusedParameters": true
   },
   "include": ["src"],
-  "exclude": ["src/proof/rules.test.ts"]
+  "exclude": ["src/proof/rules.test.ts", "src/cues.test.ts"]
 }

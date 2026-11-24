@@ -2,6 +2,22 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { currentMonitor, getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import appIconUrl from "../src-tauri/icons/128x128.png";
+import {
+  armWater,
+  type CueStore,
+  clampHours,
+  dueReminders,
+  formatDeviceTime,
+  formatIstStamp,
+  istDateKey,
+  istParts,
+  istWallToInstant,
+  type Reminder,
+  readCueStore,
+  reminderInstant,
+  SNOOZE_MINUTES,
+  waterIsDue,
+} from "./cues";
 import { attachProof } from "./proof/field";
 import "./styles.css";
 
@@ -114,12 +130,18 @@ let pendingFocus: number | null = null;
 let errors: FieldError[] = [];
 let banner: { tone: "warn" | "block" | "error" | "note"; title: string; body: string } | null = null;
 let saving = false;
+const CUE_KEY = "adops-cues-v1";
+let cues: CueStore = loadCues();
+let activeCue: { kind: "reminder"; reminder: Reminder } | { kind: "water" } | null = null;
+let cueRevealed = false;
+let hiddenByUser = false;
+let parkedCueKeys = new Set<string>();
 let shortcutNote = "";
 let importNote = "";
 let historyEntries: HistoryEntry[] = [];
 let historyTotal = 0;
 let historyDate = "";
-let currentView: "entry" | "history" | "settings" | "eod" = "entry";
+let currentView: "entry" | "reminders" | "history" | "settings" | "eod" = "entry";
 let editingId = "";
 let confirmingDeleteId = "";
 let historyNote = "";
@@ -149,7 +171,7 @@ themeQuery.addEventListener("change", () => {
 applyTheme(storedTheme());
 
 root.innerHTML = `
-  <section class="panel" id="panel">
+  <section class="panel is-entry" id="panel">
     <header data-tauri-drag-region="deep">
       <button class="header-tool back-button" id="back" type="button" aria-label="Back" title="Back" data-tauri-drag-region="false">
         <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M15 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -182,11 +204,47 @@ root.innerHTML = `
         </button>
       </div>
     </header>
+    <nav class="view-tabs" id="view-tabs" aria-label="Work Log sections">
+      <button class="view-tab is-selected" id="tab-log" type="button" role="tab" aria-selected="true">
+        <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M3.2 2.2h6.2L12.8 5.6V13.2a.8.8 0 0 1-.8.8H3.2a.8.8 0 0 1-.8-.8V3a.8.8 0 0 1 .8-.8z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M9.2 2.4V5.4h3" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M4.6 8h4.2M4.6 10.4h2.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+        Work Log
+      </button>
+      <button class="view-tab" id="tab-reminders" type="button" role="tab" aria-selected="false">
+        <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M8 2.2a1.1 1.1 0 0 0-1.1 1.1v.5C4.6 4.3 3.4 6 3.4 8.2v2.1l-.8 1.1h10.8l-.8-1.1V8.2c0-2.2-1.2-3.9-3.5-4.4v-.5A1.1 1.1 0 0 0 8 2.2z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M6.6 11.8a1.4 1.4 0 0 0 2.8 0" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+        Reminders
+      </button>
+    </nav>
     <div class="stage" id="stage">
     <div class="summary" id="summary"></div>
     <div class="notice" id="notice"></div>
     <div class="today" id="today"></div>
     <div class="tasks" id="tasks"></div>
+    <section class="reminders" id="reminders">
+      <h2>Add Reminder</h2>
+      <label class="field"><span>Subject</span>
+        <input id="reminder-line" maxlength="160" placeholder="Enter reminder subject..." spellcheck="true" />
+      </label>
+      <div class="when">
+        <div class="when-caption">
+          <span>Date &amp; Time</span>
+          <span>India Standard Time</span>
+        </div>
+        <div class="when-grid">
+          <input id="reminder-date" type="date" aria-label="Date in India Standard Time" />
+          <input id="reminder-time" type="time" aria-label="Time in India Standard Time" />
+        </div>
+        <p class="when-note" id="reminder-local"></p>
+      </div>
+      <p class="error" id="reminder-message" hidden></p>
+      <div id="reminder-list"></div>
+      <div class="reminder-footer">
+        <p class="reminder-count" id="reminder-count">
+          <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M3 4.5h10M3 8h10M3 11.5h10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+          <span id="reminder-count-label">My Reminders (0)</span>
+        </p>
+        <button class="primary" id="add-reminder" type="button">Save Reminder</button>
+      </div>
+    </section>
     <div class="success" id="success" aria-live="polite">Saved</div>
     <div class="actions" id="actions"></div>
       <section class="settings" id="settings">
@@ -215,6 +273,28 @@ root.innerHTML = `
         <label class="field" id="key-field" hidden><span>New service account key</span>
           <textarea id="account-key" spellcheck="false" autocomplete="off" placeholder="Paste a new JSON key. The saved key is never shown."></textarea>
         </label>
+      </section>
+      <section class="settings-group" aria-labelledby="settings-water">
+        <h2 id="settings-water">Water break</h2>
+        <p class="settings-note">A water break stays on screen until you choose OK. The next one is counted from that OK.</p>
+        <label class="check-row">
+          <input id="water-enabled" type="checkbox" />
+          <span>Remind me to drink water</span>
+        </label>
+        <div class="hours-row">
+          <span>Every</span>
+          <input id="water-hours" type="number" min="1" max="8" step="1" value="2" inputmode="numeric" aria-label="Hours between water breaks" />
+          <span>hours</span>
+        </div>
+        <p class="settings-note" id="water-next"></p>
+      </section>
+      <section class="settings-group" aria-labelledby="settings-windows">
+        <h2 id="settings-windows">Windows</h2>
+        <label class="check-row">
+          <input id="launch-at-login" type="checkbox" />
+          <span>Open when I sign in to Windows</span>
+        </label>
+        <p class="settings-note" id="launch-note">Opening the app again shows the copy already running, including an older version, so the sheet is updated once.</p>
       </section>
       <fieldset class="theme-choice">
         <legend>Theme</legend>
@@ -245,6 +325,22 @@ root.innerHTML = `
         <button class="primary" id="copy-body" type="button">Copy body</button>
       </div>
     </section>
+    </div>
+    <div class="cue" id="cue" hidden>
+      <div class="cue-card" id="cue-card" role="alertdialog" aria-modal="true" aria-labelledby="cue-title">
+        <div class="cue-main">
+          <div class="cue-art" id="cue-art"></div>
+          <div class="cue-copy">
+            <h2 id="cue-title"></h2>
+            <p class="cue-line" id="cue-line"></p>
+            <p id="cue-detail"></p>
+          </div>
+        </div>
+        <div class="cue-actions">
+          <button class="primary" id="cue-ok" type="button">OK</button>
+          <button class="secondary cue-again" id="cue-again" type="button" hidden>Remind Me Again</button>
+        </div>
+      </div>
     </div>
   </section>
 `;
@@ -328,12 +424,20 @@ window.addEventListener("keydown", (event) => {
   event.preventDefault();
   void openEod();
 });
-required<HTMLButtonElement>("#minimize").addEventListener("click", () => {
-  void closePanel();
-});
-required<HTMLButtonElement>("#close").addEventListener("click", () => {
-  void closePanel();
-});
+for (const id of ["#minimize", "#close"]) {
+  const button = required<HTMLButtonElement>(id);
+  button.addEventListener("mousedown", (event) => {
+    event.stopPropagation();
+    if (event.button !== 0) {
+      return;
+    }
+    event.preventDefault();
+    void closePanel();
+  });
+  button.addEventListener("click", () => {
+    void closePanel();
+  });
+}
 
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
@@ -345,6 +449,25 @@ document.addEventListener("keydown", (event) => {
 required<HTMLButtonElement>("#save-connection").addEventListener("click", () => {
   void saveSettings();
 });
+required<HTMLInputElement>("#launch-at-login").addEventListener("change", () => {
+  const input = required<HTMLInputElement>("#launch-at-login");
+  const note = required<HTMLElement>("#launch-note");
+  const enabled = input.checked;
+  void invoke("set_launch_at_login", { enabled })
+    .then(() => {
+      note.textContent =
+        "Opening the app again shows the copy already running, including an older version, so the sheet is updated once.";
+    })
+    .catch((error: unknown) => {
+      input.checked = !enabled;
+      note.textContent =
+        typeof error === "string"
+          ? error
+          : error instanceof Error
+            ? error.message
+            : "Windows sign-in could not be updated.";
+    });
+});
 required<HTMLButtonElement>("#copy-subject").addEventListener("click", () => {
   void copyEod("subject");
 });
@@ -352,32 +475,42 @@ required<HTMLButtonElement>("#copy-body").addEventListener("click", () => {
   void copyEod("body");
 });
 
+bindCues();
 void boot();
 
 async function boot(): Promise<void> {
+  await listen("cue-tick", () => {
+    tickCues();
+  });
   await listen<string>("shortcut-unavailable", () => {
     shortcutNote =
       "Shift+Z is unavailable. Use the menu bar icon. On macOS, allow AdOps Work Tracker in Accessibility settings.";
     paintChrome();
   });
   await listen<{ subjects: string[]; note?: string | null }>("panel-open", (event) => {
+    noteShownByUser();
     showEntry();
     void refreshAndOpen(event.payload.subjects, event.payload.note ?? "");
   });
   await listen("show-settings", () => {
+    noteShownByUser();
     void openSettings();
   });
   await listen("show-history", () => {
+    noteShownByUser();
     void openHistory();
   });
   await listen("show-eod", () => {
+    noteShownByUser();
     void openEod();
   });
   await listen("show-entry", () => {
+    noteShownByUser();
     showEntry();
     paint();
   });
   await listen("focus-minutes", () => {
+    noteShownByUser();
     showEntry();
     paint();
     focusMinutes();
@@ -532,15 +665,38 @@ function setupIncomplete(current: Session | null): boolean {
 }
 
 function showEntry(): void {
-  panel.classList.remove("is-settings", "is-history", "is-eod");
+  panel.classList.add("is-entry");
+  panel.classList.remove("is-settings", "is-history", "is-eod", "is-reminders");
   panelTitle.textContent = "Work Log";
   setHeaderMode("entry");
+  setTab("log");
   revealView("entry");
+}
+
+function showReminders(): void {
+  panel.classList.add("is-reminders");
+  panel.classList.remove("is-entry", "is-settings", "is-history", "is-eod", "is-success", "is-closing");
+  panelTitle.textContent = "Work Log";
+  setHeaderMode("entry");
+  setTab("reminders");
+  revealView("reminders");
+  seedReminderForm();
+  paintReminderList();
+  scheduleFit();
+}
+
+function setTab(tab: "log" | "reminders"): void {
+  const log = required<HTMLButtonElement>("#tab-log");
+  const reminders = required<HTMLButtonElement>("#tab-reminders");
+  log.classList.toggle("is-selected", tab === "log");
+  reminders.classList.toggle("is-selected", tab === "reminders");
+  log.setAttribute("aria-selected", tab === "log" ? "true" : "false");
+  reminders.setAttribute("aria-selected", tab === "reminders" ? "true" : "false");
 }
 
 async function openSettings(): Promise<void> {
   panel.classList.add("is-settings");
-  panel.classList.remove("is-history", "is-eod", "is-success", "is-closing");
+  panel.classList.remove("is-entry", "is-reminders", "is-history", "is-eod", "is-success", "is-closing");
   panelTitle.textContent = "Settings";
   setHeaderMode("settings");
   revealView("settings");
@@ -552,6 +708,11 @@ async function openSettings(): Promise<void> {
   keyField.hidden = true;
   paintKeyStatus();
   selectTheme(storedTheme());
+  void invoke<boolean>("launch_at_login")
+    .then((enabled) => {
+      required<HTMLInputElement>("#launch-at-login").checked = enabled;
+    })
+    .catch(() => undefined);
   settingsStatus.hidden = true;
   settingsStatus.textContent = "";
   shareNote.textContent = session?.share_instructions ?? "";
@@ -598,7 +759,7 @@ function renderAssociateActions(mode: "save" | "confirm" | "rename"): void {
 
 async function openEod(): Promise<void> {
   panel.classList.add("is-eod");
-  panel.classList.remove("is-settings", "is-history", "is-success", "is-closing");
+  panel.classList.remove("is-entry", "is-reminders", "is-settings", "is-history", "is-success", "is-closing");
   panelTitle.textContent = "Summary";
   setHeaderMode("eod");
   revealView("eod");
@@ -638,7 +799,7 @@ async function copyEod(part: "subject" | "body"): Promise<void> {
 
 async function openHistory(): Promise<void> {
   panel.classList.add("is-history");
-  panel.classList.remove("is-settings", "is-eod", "is-success", "is-closing");
+  panel.classList.remove("is-entry", "is-reminders", "is-settings", "is-eod", "is-success", "is-closing");
   panelTitle.textContent = "History";
   setHeaderMode("history");
   revealView("history");
@@ -1209,13 +1370,13 @@ function selectTheme(choice: ThemeChoice): void {
   });
 }
 
-function setHeaderMode(mode: "entry" | "history" | "settings" | "eod"): void {
+function setHeaderMode(mode: "entry" | "reminders" | "history" | "settings" | "eod"): void {
   summaryButton.setAttribute("aria-pressed", mode === "eod" ? "true" : "false");
   historyButton.setAttribute("aria-pressed", mode === "history" ? "true" : "false");
   settingsButton.setAttribute("aria-pressed", mode === "settings" ? "true" : "false");
 }
 
-function revealView(next: "entry" | "history" | "settings" | "eod"): void {
+function revealView(next: "entry" | "reminders" | "history" | "settings" | "eod"): void {
   if (currentView === next) {
     return;
   }
@@ -1589,14 +1750,410 @@ function wait(ms: number): Promise<void> {
   });
 }
 
+function loadCues(): CueStore {
+  return readCueStore(localStorage.getItem(CUE_KEY));
+}
+
+function persistCues(): void {
+  localStorage.setItem(CUE_KEY, JSON.stringify(cues));
+  paintReminderList();
+  paintWater();
+}
+
+function paintReminderList(): void {
+  const list = required<HTMLElement>("#reminder-list");
+  required<HTMLElement>("#reminder-count-label").textContent = `My Reminders (${cues.reminders.length})`;
+  list.replaceChildren();
+  const now = new Date();
+  for (const reminder of cues.reminders) {
+    const row = document.createElement("div");
+    row.className = "reminder-row";
+    const copy = document.createElement("div");
+    copy.className = "reminder-copy";
+    const line = document.createElement("strong");
+    line.textContent = reminder.line;
+    const when = document.createElement("span");
+    const instant = reminderInstant(reminder, now);
+    when.textContent = reminderStatus(reminder, instant, now);
+    copy.append(line, when);
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "secondary";
+    remove.textContent = "Remove";
+    remove.addEventListener("click", () => {
+      cues.reminders = cues.reminders.filter((item) => item.id !== reminder.id);
+      delete cues.acknowledged[reminder.id];
+      if (activeCue?.kind === "reminder" && activeCue.reminder.id === reminder.id) {
+        dismissCue();
+      }
+      persistCues();
+    });
+    row.append(copy, remove);
+    list.append(row);
+  }
+}
+
+function reminderStatus(reminder: Reminder, instant: Date, now: Date): string {
+  const stamp = `${formatIstStamp(instant)} · ${formatDeviceTime(instant, now)}`;
+  if (reminder.done) {
+    return `Done · ${stamp}`;
+  }
+  if (reminder.snoozeUntil !== null && reminder.snoozeUntil > now.getTime()) {
+    const again = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(
+      new Date(reminder.snoozeUntil),
+    );
+    return `Again at ${again} · ${stamp}`;
+  }
+  return stamp;
+}
+
+function paintWater(): void {
+  const next = required<HTMLElement>("#water-next");
+  const hours = required<HTMLInputElement>("#water-hours");
+  const enabled = required<HTMLInputElement>("#water-enabled");
+  hours.value = String(cues.water.intervalHours);
+  enabled.checked = cues.water.enabled;
+  if (!cues.water.enabled || cues.water.nextAt === null) {
+    next.textContent = "Water breaks are off.";
+    return;
+  }
+  const when = new Intl.DateTimeFormat(undefined, {
+    hour: "numeric",
+    minute: "2-digit",
+  }).format(new Date(cues.water.nextAt));
+  next.textContent = `Next water break at ${when} on this computer.`;
+}
+
+function reminderMessage(text: string): void {
+  const message = required<HTMLElement>("#reminder-message");
+  message.hidden = text.length === 0;
+  message.textContent = text;
+}
+
+function seedReminderForm(): void {
+  const date = required<HTMLInputElement>("#reminder-date");
+  const time = required<HTMLInputElement>("#reminder-time");
+  const when = readReminderWhen();
+  const ahead = when
+    ? istWallToInstant(when, when.hour, when.minute).getTime() > Date.now()
+    : false;
+  if (!ahead) {
+    const parts = istParts(new Date(Date.now() + 60 * 60 * 1000));
+    date.value = `${parts.year}-${String(parts.month).padStart(2, "0")}-${String(parts.day).padStart(2, "0")}`;
+    time.value = `${String(parts.hour).padStart(2, "0")}:${String(parts.minute).padStart(2, "0")}`;
+  }
+  paintReminderPreview();
+}
+
+function readReminderWhen(): { year: number; month: number; day: number; hour: number; minute: number } | null {
+  const date = /^(\d{4})-(\d{2})-(\d{2})$/.exec(required<HTMLInputElement>("#reminder-date").value);
+  const time = /^(\d{2}):(\d{2})$/.exec(required<HTMLInputElement>("#reminder-time").value);
+  if (!date || !time) {
+    return null;
+  }
+  const hour = Number(time[1]);
+  const minute = Number(time[2]);
+  if (hour > 23 || minute > 59) {
+    return null;
+  }
+  return {
+    year: Number(date[1]),
+    month: Number(date[2]),
+    day: Number(date[3]),
+    hour,
+    minute,
+  };
+}
+
+function paintReminderPreview(): void {
+  const note = required<HTMLElement>("#reminder-local");
+  const when = readReminderWhen();
+  if (!when) {
+    note.classList.remove("is-past");
+    note.textContent = "Choose a date and time in India Standard Time.";
+    return;
+  }
+  const instant = istWallToInstant(when, when.hour, when.minute);
+  const local = formatDeviceTime(instant, new Date());
+  const past = instant.getTime() <= Date.now();
+  note.classList.toggle("is-past", past);
+  note.textContent = past
+    ? `${formatIstStamp(instant)} is ${local}. That time has already passed.`
+    : `Opens at ${local}. ${formatIstStamp(instant)}.`;
+}
+
+function addReminder(): void {
+  const line = required<HTMLInputElement>("#reminder-line").value.trim();
+  const when = readReminderWhen();
+  if (!line) {
+    reminderMessage("Write the reminder subject first.");
+    return;
+  }
+  if (!when) {
+    reminderMessage("Choose a date and time in India Standard Time.");
+    return;
+  }
+  const instant = istWallToInstant(when, when.hour, when.minute);
+  if (instant.getTime() <= Date.now()) {
+    reminderMessage(`${formatIstStamp(instant)} is ${formatDeviceTime(instant, new Date())}. That time has already passed, so choose a later time. The reminder opens then, not when you save.`);
+    return;
+  }
+  const reminder: Reminder = {
+    id: crypto.randomUUID(),
+    line,
+    istYear: when.year,
+    istMonth: when.month,
+    istDay: when.day,
+    istHour: when.hour,
+    istMinute: when.minute,
+    repeats: false,
+    done: false,
+    snoozeUntil: null,
+  };
+  cues.reminders.push(reminder);
+  required<HTMLInputElement>("#reminder-line").value = "";
+  reminderMessage("");
+  persistCues();
+}
+
+function bindCues(): void {
+  paintReminderList();
+  paintWater();
+  seedReminderForm();
+  required<HTMLButtonElement>("#tab-log").addEventListener("click", () => {
+    if (activeCue) {
+      focusCueOk();
+      return;
+    }
+    showEntry();
+    scheduleFit();
+  });
+  required<HTMLButtonElement>("#tab-reminders").addEventListener("click", () => {
+    if (activeCue) {
+      focusCueOk();
+      return;
+    }
+    showReminders();
+  });
+  required<HTMLInputElement>("#reminder-date").addEventListener("input", paintReminderPreview);
+  required<HTMLInputElement>("#reminder-time").addEventListener("input", paintReminderPreview);
+  required<HTMLButtonElement>("#add-reminder").addEventListener("click", addReminder);
+  required<HTMLButtonElement>("#cue-ok").addEventListener("click", acknowledgeCue);
+  required<HTMLButtonElement>("#cue-again").addEventListener("click", snoozeCue);
+  required<HTMLInputElement>("#water-enabled").addEventListener("change", () => {
+    cues.water.enabled = required<HTMLInputElement>("#water-enabled").checked;
+    cues.water = armWater(cues.water, new Date());
+    persistCues();
+  });
+  required<HTMLInputElement>("#water-hours").addEventListener("change", () => {
+    cues.water.intervalHours = clampHours(Number(required<HTMLInputElement>("#water-hours").value));
+    cues.water = armWater(cues.water, new Date());
+    persistCues();
+  });
+  window.setInterval(tickCues, 20_000);
+  tickCues();
+}
+
+function cueIdentity(cue: NonNullable<typeof activeCue>): string {
+  if (cue.kind === "water") {
+    return `water:${cues.water.nextAt ?? 0}`;
+  }
+  return `reminder:${cue.reminder.id}:${cue.reminder.snoozeUntil ?? 0}`;
+}
+
+function dueCueKeys(now: Date): string[] {
+  const keys = dueReminders(cues, now).map(
+    (reminder) => `reminder:${reminder.id}:${reminder.snoozeUntil ?? 0}`,
+  );
+  if (waterIsDue(cues, now)) {
+    keys.push(`water:${cues.water.nextAt ?? 0}`);
+  }
+  if (activeCue) {
+    keys.push(cueIdentity(activeCue));
+  }
+  return keys;
+}
+
+function noteShownByUser(): void {
+  const wasHidden = hiddenByUser;
+  hiddenByUser = false;
+  parkedCueKeys.clear();
+  if (activeCue) {
+    cueRevealed = true;
+    return;
+  }
+  if (wasHidden) {
+    tickCues();
+  }
+}
+
+function tickCues(): void {
+  const now = new Date();
+  if (hiddenByUser) {
+    const fresh = dueCueKeys(now).some((key) => !parkedCueKeys.has(key));
+    if (!fresh) {
+      return;
+    }
+    hiddenByUser = false;
+  }
+  if (activeCue) {
+    void revealCue();
+    return;
+  }
+  const [reminder] = dueReminders(cues, now);
+  if (reminder) {
+    activeCue = { kind: "reminder", reminder };
+    showCue();
+    return;
+  }
+  if (waterIsDue(cues, now)) {
+    activeCue = { kind: "water" };
+    showCue();
+  }
+}
+
+function showCue(): void {
+  if (!activeCue) {
+    return;
+  }
+  const card = required<HTMLElement>("#cue-card");
+  const title = required<HTMLElement>("#cue-title");
+  const line = required<HTMLElement>("#cue-line");
+  const detail = required<HTMLElement>("#cue-detail");
+  const art = required<HTMLElement>("#cue-art");
+  const again = required<HTMLButtonElement>("#cue-again");
+  art.replaceChildren();
+  if (activeCue.kind === "reminder") {
+    card.dataset.kind = "reminder";
+    title.textContent = "Reminder";
+    line.hidden = false;
+    line.textContent = activeCue.reminder.line;
+    detail.hidden = true;
+    again.hidden = false;
+    art.append(bellArt());
+  } else {
+    card.dataset.kind = "water";
+    title.textContent = "Time for a water break.";
+    line.hidden = true;
+    detail.hidden = false;
+    detail.textContent = "Drink some water and stay refreshed.";
+    again.hidden = true;
+    art.append(dropArt());
+  }
+  required<HTMLElement>("#cue").hidden = false;
+  panel.classList.add("is-cue");
+  cueRevealed = false;
+  void invoke("hold_panel", { held: true }).catch(() => undefined);
+  void revealCue();
+  scheduleFit();
+  focusCueOk();
+}
+
+function focusCueOk(): void {
+  const ok = required<HTMLButtonElement>("#cue-ok");
+  if ("focusVisible" in HTMLElement.prototype) {
+    ok.focus({ focusVisible: true } as FocusOptions);
+    return;
+  }
+  ok.focus();
+}
+
+async function revealCue(): Promise<void> {
+  if (hiddenByUser || !activeCue || cueRevealed) {
+    return;
+  }
+  cueRevealed = true;
+  try {
+    const window = getCurrentWindow();
+    await window.show();
+    await window.unminimize();
+    await window.setFocus();
+  } catch {
+    cueRevealed = true;
+  }
+}
+
+function acknowledgeCue(): void {
+  if (!activeCue) {
+    return;
+  }
+  const now = new Date();
+  if (activeCue.kind === "reminder") {
+    const cue = activeCue;
+    const reminder = cues.reminders.find((item) => item.id === cue.reminder.id);
+    if (reminder) {
+      reminder.snoozeUntil = null;
+      if (reminder.repeats) {
+        cues.acknowledged[reminder.id] = istDateKey(now);
+      } else {
+        reminder.done = true;
+      }
+    }
+  } else {
+    cues.water.nextAt = now.getTime() + cues.water.intervalHours * 60 * 60 * 1000;
+  }
+  dismissCue();
+  persistCues();
+  tickCues();
+}
+
+function snoozeCue(): void {
+  if (activeCue?.kind !== "reminder") {
+    return;
+  }
+  const cue = activeCue;
+  const reminder = cues.reminders.find((item) => item.id === cue.reminder.id);
+  if (reminder) {
+    reminder.snoozeUntil = Date.now() + SNOOZE_MINUTES * 60 * 1000;
+  }
+  dismissCue();
+  persistCues();
+}
+
+function dismissCue(): void {
+  activeCue = null;
+  cueRevealed = false;
+  required<HTMLElement>("#cue").hidden = true;
+  panel.classList.remove("is-cue");
+  void invoke("hold_panel", { held: false }).catch(() => undefined);
+  scheduleFit();
+}
+
+function sparkle(): string {
+  return '<path class="spark" d="M58 12l1.3 3.4 3.4 1.3-3.4 1.3L58 21.4 56.7 18 53.3 16.7 56.7 15.4z"/>';
+}
+
+function dropArt(): SVGSVGElement {
+  const icon = svg(
+    `<path class="face" d="M32 8c0 0-14 16-14 28a14 14 0 0 0 28 0C46 24 32 8 32 8z"/><circle class="feature" cx="26.5" cy="36" r="1.6"/><circle class="feature" cx="37.5" cy="36" r="1.6"/><path d="M27 42.5c1.8 2 5.2 2 7 0" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>${sparkle()}`,
+  );
+  icon.setAttribute("viewBox", "0 0 68 64");
+  icon.classList.add("cue-character");
+  return icon;
+}
+
+function bellArt(): SVGSVGElement {
+  const icon = svg(
+    `<path class="face" d="M32 10a3 3 0 0 0-3 3v1.6C21 16.2 16 22 16 29v8l-3 4h38l-3-4v-8c0-7-5-12.8-13-14.4V13a3 3 0 0 0-3-3z"/><path d="M27 42.5a5 5 0 0 0 10 0" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>${sparkle()}`,
+  );
+  icon.setAttribute("viewBox", "0 0 68 64");
+  icon.classList.add("cue-character");
+  return icon;
+}
+
 async function closePanel(gentle = false): Promise<void> {
   if (panel.classList.contains("is-closing")) {
     return;
   }
+  hiddenByUser = true;
+  parkedCueKeys = new Set(dueCueKeys(new Date()));
+  cueRevealed = false;
   panel.classList.add("is-closing");
+  void invoke("hold_panel", { held: false }).catch(() => undefined);
   if (gentle && reduceMotion) {
     panel.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 160, fill: "forwards" });
   }
+  const delay = gentle ? (reduceMotion ? 80 : 220) : 0;
   window.setTimeout(() => {
     void invoke("hide_panel");
     saving = false;
@@ -1608,7 +2165,7 @@ async function closePanel(gentle = false): Promise<void> {
     panel.classList.remove("is-closing", "is-success");
     panel.style.removeProperty("opacity");
     paint();
-  }, reduceMotion ? (gentle ? 160 : 0) : gentle ? 220 : 160);
+  }, delay);
 }
 
 function subjectRow(draft: Draft, index: number): HTMLElement {
@@ -1995,6 +2552,9 @@ function finishWindowSize(): void {
 }
 
 async function fitWindow(): Promise<void> {
+  if (hiddenByUser) {
+    return;
+  }
   const token = fitToken;
   try {
     const win = getCurrentWindow();
@@ -2008,7 +2568,8 @@ async function fitWindow(): Promise<void> {
     panel.classList.add("is-measuring");
     const natural = panel.offsetHeight;
     panel.classList.remove("is-measuring");
-    const height = Math.min(Math.max(natural, 360), maxInner);
+    const floor = panel.classList.contains("is-cue") ? 180 : 360;
+    const height = Math.min(Math.max(natural, floor), maxInner);
     const physical = await win.innerSize();
     if (token !== fitToken) {
       return;

@@ -590,7 +590,8 @@ impl SheetPort for GoogleSheet {
         self.forget_rows(title);
         self.batch(json!({ "requests": insert_requests(sheet_id, start) }))?;
         let row_number = start + 1;
-        self.write_user_entered(title, row_number, &values)
+        self.write_user_entered(title, row_number, &values)?;
+        self.collapse_duplicate_entry_ids(title)
     }
 
     fn row_template(&mut self, title: &str) -> Result<RowTemplate, Error> {
@@ -762,6 +763,35 @@ impl SheetPort for GoogleSheet {
         self.forget_rows(new_title);
         self.clear_copied_rows(new_title)
     }
+
+    fn collapse_duplicate_entry_ids(&mut self, title: &str) -> Result<(), Error> {
+        let rows = self.rendered_values(&format!("{title}!L:L"), "FORMATTED_VALUE")?;
+        let ids = rows
+            .into_iter()
+            .map(|row| row.into_iter().next().unwrap_or_default())
+            .collect::<Vec<_>>();
+        for index in extra_entry_id_rows(&ids) {
+            self.delete_row(title, index)?;
+        }
+        Ok(())
+    }
+}
+
+/// Rows to delete so each Entry ID remains once. Later copies go first.
+fn extra_entry_id_rows(ids: &[String]) -> Vec<usize> {
+    let mut seen = HashSet::new();
+    let mut extras = Vec::new();
+    for (index, id) in ids.iter().enumerate() {
+        let id = id.trim();
+        if id.is_empty() || id == ENTRY_ID_HEADER {
+            continue;
+        }
+        if !seen.insert(id.to_string()) {
+            extras.push(index);
+        }
+    }
+    extras.reverse();
+    extras
 }
 
 fn duplicate_sheet_body(
@@ -796,7 +826,7 @@ fn insert_requests(sheet_id: i64, start: i64) -> Vec<serde_json::Value> {
                 "startIndex": start,
                 "endIndex": start + 1
             },
-            "inheritFromBefore": true
+            "inheritFromBefore": false
         }
     })];
     // Row 2 is the hand-entered template. Copy its format and dropdowns onto the new row.
@@ -962,6 +992,19 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_entry_id_keeps_the_first_row() {
+        let ids = vec![
+            "Entry ID".into(),
+            String::new(),
+            "task-a".into(),
+            "task-a".into(),
+            "task-b".into(),
+            " task-b ".into(),
+        ];
+        assert_eq!(extra_entry_id_rows(&ids), vec![5, 3]);
+    }
+
+    #[test]
     fn a_ref_error_does_not_cover_the_new_row() {
         assert!(sum_covers("=SUM(H2:H6)", 5));
         assert!(sum_covers("=sum( H2 : H6 )", 2));
@@ -973,7 +1016,8 @@ mod tests {
     fn a_new_row_copies_row_2_and_writes_dates_and_mins_as_numbers() {
         let requests = insert_requests(9, 2);
         let rendered = serde_json::to_string(&requests).unwrap();
-        assert!(rendered.contains("\"inheritFromBefore\":true"));
+        assert!(rendered.contains("\"inheritFromBefore\":false"));
+        assert_eq!(rendered.matches("insertDimension").count(), 1);
         assert!(rendered.contains("PASTE_FORMAT"));
         assert!(rendered.contains("PASTE_DATA_VALIDATION"));
         assert!(rendered.contains("\"startRowIndex\":1"));

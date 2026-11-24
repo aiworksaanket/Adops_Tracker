@@ -661,6 +661,25 @@ impl Database {
         })
     }
 
+    /// Hold a queued row so a second sync cannot write it at the same time.
+    ///
+    /// The sheet insert is not inside this database, so two open copies can both
+    /// see the row as queued and append it twice. The first claim wins. The hold
+    /// expires so a crash still retries.
+    pub(crate) fn claim_for_sync(&self, entry_id: &str, now: DateTime<Utc>) -> Result<bool, Error> {
+        let until = now + chrono::Duration::seconds(120);
+        self.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE entries SET next_retry_at = ?2
+                 WHERE entry_id = ?1
+                   AND sync_status = 'queued'
+                   AND (next_retry_at IS NULL OR next_retry_at <= ?3)",
+                params![entry_id, format_utc(until), format_utc(now)],
+            )?;
+            Ok(changed == 1)
+        })
+    }
+
     /// Keep the entry, and schedule the next attempt. Failures never delete it.
     pub fn record_sync_failure(&self, entry_id: &str, now: DateTime<Utc>) -> Result<(), Error> {
         self.with_tx(|tx| {
