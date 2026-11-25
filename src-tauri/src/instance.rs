@@ -4,8 +4,7 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, SetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
-    ERROR_SUCCESS, HANDLE,
-    HWND, LPARAM,
+    ERROR_INVALID_PARAMETER, ERROR_SUCCESS, HANDLE, HWND, LPARAM,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -63,11 +62,16 @@ struct TrackerProcess {
 pub fn claim_single_instance() -> bool {
     let others = other_trackers();
     if !others.is_empty() {
-        if different_install(&others) {
-            tell_user_one_copy_is_open();
+        if !different_install(&others) {
+            reveal_window(None);
+            return false;
         }
-        reveal_window(None);
-        return false;
+        // A newer install replaces the copy already running so only one writer stays.
+        if others.iter().any(|other| !retire_process(other.pid)) {
+            tell_user_one_copy_is_open();
+            reveal_window(None);
+            return false;
+        }
     }
     if !hold_instance_mutex() {
         reveal_window(None);
@@ -113,7 +117,7 @@ fn hold_instance_mutex() -> bool {
     unsafe { SetLastError(0) };
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     if handle.is_null() {
-        return true;
+        return false;
     }
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         unsafe { CloseHandle(handle) };
@@ -133,8 +137,15 @@ fn watch_for_later_copies() {
                 (Some(mine), Some(theirs)) => theirs > mine,
                 _ => true,
             };
-            if later && (stop_process(other.pid) || !process_is_running(other.pid)) {
-                // A second launch should not pull the window back after the user closed it.
+            if !later {
+                reveal_window(Some(other.pid));
+                std::process::exit(0);
+            }
+            // A known different install is a newer launch taking over. Don't kill it.
+            if other.path.is_some() && different_install(std::slice::from_ref(&other)) {
+                continue;
+            }
+            if retire_process(other.pid) {
                 if !user_dismissed() {
                     reveal_window(Some(me));
                 }
@@ -226,13 +237,27 @@ fn zero_filetime() -> windows_sys::Win32::Foundation::FILETIME {
 
 fn process_is_running(pid: u32) -> bool {
     unsafe {
+        SetLastError(0);
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return false;
+        if !handle.is_null() {
+            CloseHandle(handle);
+            return true;
         }
-        CloseHandle(handle);
-        true
+        // Access denied still means the process exists. Only a missing pid is gone.
+        GetLastError() != ERROR_INVALID_PARAMETER
     }
+}
+
+/// Stop the other tracker and wait until it is actually gone.
+fn retire_process(pid: u32) -> bool {
+    let _ = stop_process(pid);
+    for _ in 0..10 {
+        if !process_is_running(pid) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    !process_is_running(pid)
 }
 
 fn stop_process(pid: u32) -> bool {

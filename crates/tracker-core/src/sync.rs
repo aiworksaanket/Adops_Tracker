@@ -60,7 +60,7 @@ pub trait SheetPort {
     fn repair_totals(&mut self, _title: &str, _written_row: i64) -> Result<(), Error> {
         Ok(())
     }
-    /// Remove later rows that repeat an Entry ID. The first copy stays.
+    /// Remove older rows that repeat an Entry ID. The newest copy stays.
     fn collapse_duplicate_entry_ids(&mut self, _title: &str) -> Result<(), Error> {
         Ok(())
     }
@@ -351,12 +351,26 @@ fn insert_new(
 ) -> Result<SyncOutcome, Error> {
     let grid = sheet.read_grid(title)?;
     let index = insert_index(&grid);
-    let sheet_row = i64::try_from(index).map_err(|_| Error::InvalidSheetRow)? + 1;
     let cells = match sheet_cells(sheet, entry, title)? {
         Ok(cells) => cells,
         Err(outcome) => return Ok(outcome),
     };
     sheet.insert_row(title, index, cells)?;
+    let hits = locate(sheet, entry)?;
+    let sheet_row = match hits.as_slice() {
+        [hit] => hit.sheet_row,
+        [] => {
+            return Err(Error::Sheet(
+                "The saved row was not on the sheet after duplicate cleanup, so it will be sent again."
+                    .into(),
+            ));
+        }
+        _ => {
+            return Err(Error::Sheet(
+                "That Entry ID is still on more than one row, so it will be sent again.".into(),
+            ));
+        }
+    };
     sheet.repair_totals(title, sheet_row)?;
     sheet.ensure_entry_id_header(title)?;
     sheet.hide_entry_id_column(title)?;

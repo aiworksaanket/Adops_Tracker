@@ -6,8 +6,11 @@ import {
   armWater,
   type CueStore,
   clampHours,
+  cueToOpen,
   dueReminders,
   formatDeviceTime,
+  reminderKey,
+  waterKey,
   formatIstStamp,
   istDateKey,
   istParts,
@@ -1596,7 +1599,7 @@ async function onSave(acknowledge: boolean): Promise<void> {
     await wait(reduceMotion ? 80 : 250);
     await playSavedLeave();
     saving = false;
-    await closePanel(true);
+    await closePanel(true, true);
     return;
   }
   saving = false;
@@ -1956,17 +1959,15 @@ function bindCues(): void {
 
 function cueIdentity(cue: NonNullable<typeof activeCue>): string {
   if (cue.kind === "water") {
-    return `water:${cues.water.nextAt ?? 0}`;
+    return waterKey(cues.water.nextAt);
   }
-  return `reminder:${cue.reminder.id}:${cue.reminder.snoozeUntil ?? 0}`;
+  return reminderKey(cue.reminder);
 }
 
 function dueCueKeys(now: Date): string[] {
-  const keys = dueReminders(cues, now).map(
-    (reminder) => `reminder:${reminder.id}:${reminder.snoozeUntil ?? 0}`,
-  );
+  const keys = dueReminders(cues, now).map((reminder) => reminderKey(reminder));
   if (waterIsDue(cues, now)) {
-    keys.push(`water:${cues.water.nextAt ?? 0}`);
+    keys.push(waterKey(cues.water.nextAt));
   }
   if (activeCue) {
     keys.push(cueIdentity(activeCue));
@@ -1987,6 +1988,13 @@ function noteShownByUser(): void {
   }
 }
 
+function retireClosedCue(): void {
+  activeCue = null;
+  cueRevealed = false;
+  required<HTMLElement>("#cue").hidden = true;
+  panel.classList.remove("is-cue");
+}
+
 function tickCues(): void {
   const now = new Date();
   if (hiddenByUser) {
@@ -1996,17 +2004,20 @@ function tickCues(): void {
     }
     hiddenByUser = false;
   }
+  if (activeCue && parkedCueKeys.has(cueIdentity(activeCue))) {
+    retireClosedCue();
+  }
   if (activeCue) {
     void revealCue();
     return;
   }
-  const [reminder] = dueReminders(cues, now);
-  if (reminder) {
-    activeCue = { kind: "reminder", reminder };
+  const next = cueToOpen(cues, now, parkedCueKeys);
+  if (next?.kind === "reminder") {
+    activeCue = { kind: "reminder", reminder: next.reminder };
     showCue();
     return;
   }
-  if (waterIsDue(cues, now)) {
+  if (next?.kind === "water") {
     activeCue = { kind: "water" };
     showCue();
   }
@@ -2141,8 +2152,19 @@ function bellArt(): SVGSVGElement {
   return icon;
 }
 
-async function closePanel(gentle = false): Promise<void> {
+async function closePanel(gentle = false, clearForm = false): Promise<void> {
+  if (clearForm) {
+    saving = false;
+    banner = null;
+    errors = [];
+    importNote = "";
+    atatOn = false;
+    drafts = [blankDraft()];
+  }
   if (panel.classList.contains("is-closing")) {
+    if (clearForm) {
+      paint();
+    }
     return;
   }
   hiddenByUser = true;
@@ -2156,12 +2178,6 @@ async function closePanel(gentle = false): Promise<void> {
   const delay = gentle ? (reduceMotion ? 80 : 220) : 0;
   window.setTimeout(() => {
     void invoke("hide_panel");
-    saving = false;
-    banner = null;
-    errors = [];
-    importNote = "";
-    atatOn = false;
-    drafts = [blankDraft()];
     panel.classList.remove("is-closing", "is-success");
     panel.style.removeProperty("opacity");
     paint();

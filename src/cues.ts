@@ -88,6 +88,30 @@ export function reminderInstant(reminder: Reminder, now: Date): Date {
   return istWallToInstant(day, reminder.istHour, reminder.istMinute);
 }
 
+export function reminderKey(reminder: Pick<Reminder, "id" | "snoozeUntil">): string {
+  return `reminder:${reminder.id}:${reminder.snoozeUntil ?? 0}`;
+}
+
+export function waterKey(nextAt: number | null): string {
+  return `water:${nextAt ?? 0}`;
+}
+
+/** The cue to open. A parked cue stays quiet until the user opens the window. */
+export function cueToOpen(
+  store: CueStore,
+  now: Date,
+  parked: ReadonlySet<string>,
+): { kind: "reminder"; reminder: Reminder } | { kind: "water" } | null {
+  const reminder = dueReminders(store, now).find((item) => !parked.has(reminderKey(item)));
+  if (reminder) {
+    return { kind: "reminder", reminder };
+  }
+  if (waterIsDue(store, now) && !parked.has(waterKey(store.water.nextAt))) {
+    return { kind: "water" };
+  }
+  return null;
+}
+
 export function dueReminders(store: CueStore, now: Date): Reminder[] {
   const key = istDateKey(now);
   return store.reminders.filter((reminder) => {

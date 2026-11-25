@@ -777,20 +777,21 @@ impl SheetPort for GoogleSheet {
     }
 }
 
-/// Rows to delete so each Entry ID remains once. Later copies go first.
+/// Rows to delete so each Entry ID remains once. The newest copy stays.
+/// Higher indexes are first, so deleting them does not shift the rows still to remove.
 fn extra_entry_id_rows(ids: &[String]) -> Vec<usize> {
-    let mut seen = HashSet::new();
+    let mut newest = HashMap::new();
     let mut extras = Vec::new();
     for (index, id) in ids.iter().enumerate() {
         let id = id.trim();
         if id.is_empty() || id == ENTRY_ID_HEADER {
             continue;
         }
-        if !seen.insert(id.to_string()) {
-            extras.push(index);
+        if let Some(previous) = newest.insert(id.to_string(), index) {
+            extras.push(previous);
         }
     }
-    extras.reverse();
+    extras.sort_unstable_by(|left, right| right.cmp(left));
     extras
 }
 
@@ -992,7 +993,7 @@ mod tests {
     }
 
     #[test]
-    fn a_repeated_entry_id_keeps_the_first_row() {
+    fn a_repeated_entry_id_keeps_the_newest_row() {
         let ids = vec![
             "Entry ID".into(),
             String::new(),
@@ -1001,7 +1002,7 @@ mod tests {
             "task-b".into(),
             " task-b ".into(),
         ];
-        assert_eq!(extra_entry_id_rows(&ids), vec![5, 3]);
+        assert_eq!(extra_entry_id_rows(&ids), vec![4, 2]);
     }
 
     #[test]

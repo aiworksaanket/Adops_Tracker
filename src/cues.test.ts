@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import {
   armWater,
+  cueToOpen,
   dueReminders,
   emptyCues,
+  reminderKey,
   formatDeviceTime,
   istWallToInstant,
   reminderInstant,
@@ -78,6 +80,13 @@ const water = armWater({ enabled: true, intervalHours: 2, nextAt: null }, now);
 assert.equal(water.nextAt, now.getTime() + 2 * 60 * 60 * 1000);
 assert.equal(waterIsDue({ ...store, water }, now), false);
 assert.equal(waterIsDue({ ...store, water: { ...water, nextAt: now.getTime() } }, now), true);
+
+const closed = emptyCues();
+closed.reminders = [{ ...morning, repeats: false }];
+closed.water = { enabled: true, intervalHours: 2, nextAt: now.getTime() };
+const parked = new Set([reminderKey(closed.reminders[0])]);
+assert.equal(cueToOpen(closed, now, parked)?.kind, "water");
+assert.equal(cueToOpen(closed, now, new Set())?.kind, "reminder");
 
 const local = formatDeviceTime(istWallToInstant({ year: 2026, month: 11, day: 20 }, 9, 30), now);
 assert.match(local, /computer/);
