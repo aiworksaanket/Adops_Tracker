@@ -741,7 +741,11 @@ impl Database {
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, Error> {
-        self.conn.lock().map_err(|_| Error::DatabasePoisoned)
+        match self.conn.lock() {
+            Ok(guard) => Ok(guard),
+            // A panic in one request must not make the saved account look deleted.
+            Err(poisoned) => Ok(poisoned.into_inner()),
+        }
     }
 }
 

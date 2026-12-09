@@ -144,6 +144,10 @@ button {
   cursor: pointer;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 button:disabled {
   cursor: not-allowed;
 }

@@ -148,8 +148,9 @@ pub fn run() {
 }
 
 fn setup_incomplete(state: &AppState) -> bool {
-    let Ok(mut credentials) = state.credentials.lock() else {
-        return true;
+    let mut credentials = match state.credentials.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
     };
     launch_needs_settings(
         state.tracker.associate_name().ok().flatten().as_deref(),

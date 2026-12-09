@@ -126,6 +126,7 @@ if (!root) {
 }
 
 let session: Session | null = null;
+let connectionDirty = false;
 let drafts: Draft[] = [blankDraft()];
 let atatOn = false;
 let applyingAtat = false;
@@ -452,6 +453,11 @@ document.addEventListener("keydown", (event) => {
 required<HTMLButtonElement>("#save-connection").addEventListener("click", () => {
   void saveSettings();
 });
+for (const id of ["#associate-name", "#account-email", "#sheet-link"]) {
+  required<HTMLInputElement>(id).addEventListener("input", () => {
+    connectionDirty = true;
+  });
+}
 required<HTMLInputElement>("#launch-at-login").addEventListener("change", () => {
   const input = required<HTMLInputElement>("#launch-at-login");
   const note = required<HTMLElement>("#launch-note");
@@ -697,18 +703,42 @@ function setTab(tab: "log" | "reminders"): void {
   reminders.setAttribute("aria-selected", tab === "reminders" ? "true" : "false");
 }
 
+function showConnection(current: Session | null): void {
+  associateName.value = current?.associate ?? "";
+  accountEmail.value = current?.email ?? "";
+  sheetLink.value = current?.sheet_link ?? "";
+}
+
+function keepConnection(current: Session | null): void {
+  if (!current) {
+    return;
+  }
+  if (!associateName.value.trim() && current.associate?.trim()) {
+    associateName.value = current.associate;
+  }
+  if (!accountEmail.value.trim() && current.email?.trim()) {
+    accountEmail.value = current.email;
+  }
+  if (!sheetLink.value.trim() && current.sheet_link?.trim()) {
+    sheetLink.value = current.sheet_link;
+  }
+}
+
 async function openSettings(): Promise<void> {
   panel.classList.add("is-settings");
   panel.classList.remove("is-entry", "is-reminders", "is-history", "is-eod", "is-success", "is-closing");
   panelTitle.textContent = "Settings";
   setHeaderMode("settings");
   revealView("settings");
-  await refreshSession();
-  associateName.value = session?.associate ?? "";
-  accountEmail.value = session?.email ?? "";
-  sheetLink.value = session?.sheet_link ?? "";
+  connectionDirty = false;
+  showConnection(session);
   accountKey.value = "";
   keyField.hidden = true;
+  paintKeyStatus();
+  await refreshSession();
+  if (!connectionDirty) {
+    showConnection(session);
+  }
   paintKeyStatus();
   selectTheme(storedTheme());
   void invoke<boolean>("launch_at_login")
@@ -1361,7 +1391,9 @@ function paintKeyStatus(): void {
   const saved = session?.key_saved === true;
   keyStatus.textContent = saved
     ? "Service account key is saved on this computer."
-    : "No service account key saved yet.";
+    : session?.email
+      ? "Paste the service account key again. The email and sheet link are still saved."
+      : "No service account key saved yet.";
   replaceKey.hidden = !saved;
   replaceKey.textContent = "Replace key";
   if (!saved) {
@@ -1401,6 +1433,10 @@ async function refreshSession(): Promise<void> {
     banner = { tone: "error", title: "Could not open the local log", body: errorText(error) };
   }
   paint();
+  if (panel.classList.contains("is-settings") && !connectionDirty) {
+    keepConnection(session);
+    paintKeyStatus();
+  }
 }
 
 function statusLabel(status: string): string {

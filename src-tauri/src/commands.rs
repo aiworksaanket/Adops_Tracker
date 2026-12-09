@@ -112,7 +112,9 @@ pub fn session(state: State<'_, AppState>) -> SessionDto {
         })
         .collect();
     let (email, sheet_link, key_saved) = connection_snapshot(&state);
-    let choices = template_for_session(&state);
+    // Dropdowns use the saved sheet cache plus the built-in lists. Reading the
+    // sheet here can take long enough that Settings still looks empty.
+    let choices = cached_choices(&state);
     let _ = prepare_sync(tracker.database());
     let queued = tracker.database().queued_count().unwrap_or(0);
     let failed = tracker.database().needs_review_count().unwrap_or(0);
@@ -465,40 +467,11 @@ fn known_choices(from_sheet: Option<Vec<String>>, known: &[&str]) -> Vec<String>
     options
 }
 
-fn template_for_session(state: &AppState) -> Option<RowTemplate> {
-    if let Ok(choices) = state.sheet_choices.lock() {
-        if let Some(template) = choices.clone() {
-            return Some(template);
-        }
+fn cached_choices(state: &AppState) -> Option<RowTemplate> {
+    match state.sheet_choices.lock() {
+        Ok(choices) => choices.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
     }
-    let template = fetch_template(state)?;
-    remember_sheet_choices(state, template.clone());
-    Some(template)
-}
-
-fn fetch_template(state: &AppState) -> Option<RowTemplate> {
-    let key = {
-        let Ok(mut credentials) = state.credentials.lock() else {
-            return None;
-        };
-        let Ok(Some(spreadsheet_id)) = credentials.spreadsheet_id() else {
-            return None;
-        };
-        if spreadsheet_id != TEST_SPREADSHEET_ID {
-            return None;
-        }
-        credentials.load_key().ok()?
-    };
-    let mut sheet = GoogleSheet::connect(TEST_SPREADSHEET_ID, key.expose()).ok()?;
-    drop(key);
-    let titles = sheet.tab_titles().ok()?;
-    let work_date = SystemClock.work_date();
-    let associate = state.tracker.associate_name().ok().flatten();
-    let tab = associate
-        .as_deref()
-        .and_then(|name| find_associate_tab(&titles, name, work_date))
-        .or_else(|| titles.first().map(String::as_str))?;
-    sheet.row_template(tab).ok()
 }
 
 fn remember_sheet_choices(state: &AppState, template: RowTemplate) {
@@ -514,8 +487,9 @@ fn clear_sheet_choices(state: &AppState) {
 }
 
 fn connection_snapshot(state: &AppState) -> (Option<String>, Option<String>, bool) {
-    let Ok(mut credentials) = state.credentials.lock() else {
-        return (None, None, false);
+    let mut credentials = match state.credentials.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
     };
     let email = credentials.service_account_email().ok().flatten();
     let sheet_link = credentials.sheet_link().ok().flatten();
