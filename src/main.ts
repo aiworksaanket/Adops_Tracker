@@ -1070,8 +1070,8 @@ function historyEditor(entry: HistoryEntry): HTMLElement {
     }),
     labeledField("Subject line", "subject_line", "text", entry.subject_line, historyIgnore(entry.entry_id, "subject")),
 
-    eodDetail(labeledSelect("Platform", "platform", session?.platforms ?? [], entry.platform), entry.eod_only),
-    eodDetail(labeledSelect("Task type", "task_type", session?.task_types ?? [], entry.task_type), entry.eod_only),
+    eodDetail(labeledSelect("Platform", "platform", choiceList(session?.platforms, PLATFORM_OPTIONS), entry.platform), entry.eod_only),
+    eodDetail(labeledSelect("Task type", "task_type", choiceList(session?.task_types, TASK_TYPE_OPTIONS), entry.task_type), entry.eod_only),
     eodDetail(labeledField("Minutes", "minutes", "text", entry.minutes > 0 ? String(entry.minutes) : ""), entry.eod_only),
     labeledField("Notes", "notes", "text", entry.notes, historyIgnore(entry.entry_id, "notes")),
     labeledField("Date", "work_date", "date", sheetDateToInput(entry.work_date)),
@@ -1359,7 +1359,9 @@ async function saveSettings(): Promise<void> {
 
 function paintKeyStatus(): void {
   const saved = session?.key_saved === true;
-  keyStatus.textContent = saved ? "Key saved" : "No key saved yet.";
+  keyStatus.textContent = saved
+    ? "Service account key is saved on this computer."
+    : "No service account key saved yet.";
   replaceKey.hidden = !saved;
   replaceKey.textContent = "Replace key";
   if (!saved) {
@@ -1398,7 +1400,7 @@ async function refreshSession(): Promise<void> {
   } catch (error) {
     banner = { tone: "error", title: "Could not open the local log", body: errorText(error) };
   }
-  paintChrome();
+  paint();
 }
 
 function statusLabel(status: string): string {
@@ -2280,20 +2282,73 @@ function field(
   return wrap;
 }
 
+const PLATFORM_OPTIONS = [
+  "Facebook",
+  "CM360",
+  "DV360",
+  "GoogleAds",
+  "Multiplatform",
+  "None",
+  "Spreadsheet",
+  "Excel",
+  "YouTube",
+  "Website",
+];
+
+const TASK_TYPE_OPTIONS = [
+  "Client Call",
+  "Trafficking",
+  "QA",
+  "Pulled Preview Links",
+  "Preview Link QA",
+  "Floodlight",
+  "Training",
+  "Reporting",
+  "Operations",
+  "Optimization",
+  "Campaign Trafficking",
+  "Campaign QA",
+];
+
+function choiceList(fromSheet: string[] | undefined, known: string[]): string[] {
+  const merged = [...(fromSheet ?? [])];
+  for (const name of known) {
+    const present = merged.some((option) => option.trim().toLowerCase() === name.toLowerCase());
+    if (!present) {
+      merged.push(name);
+    }
+  }
+  return merged;
+}
+
 function entryFields(draft: Draft, index: number): HTMLElement {
   const row = document.createElement("div");
   row.className = "entry-row";
   row.hidden = draft.eodOnly;
   row.append(
-    selectField("Platform", draft.platform, session?.platforms ?? [], "platform", index, (value) => {
+    selectField(
+      "Platform",
+      draft.platform,
+      choiceList(session?.platforms, PLATFORM_OPTIONS),
+      "platform",
+      index,
+      (value) => {
       onSharedEdit(index, "platform", value);
-    }),
+    },
+    ),
     field("Minutes", "text", draft.minutes, "minutes", index, (value) => {
       onSharedEdit(index, "minutes", value);
     }),
-    selectField("Task type", draft.taskType, session?.task_types ?? [], "task_type", index, (value) => {
-      onSharedEdit(index, "taskType", value);
-    }),
+    selectField(
+      "Task type",
+      draft.taskType,
+      choiceList(session?.task_types, TASK_TYPE_OPTIONS),
+      "task_type",
+      index,
+      (value) => {
+        onSharedEdit(index, "taskType", value);
+      },
+    ),
   );
   return row;
 }

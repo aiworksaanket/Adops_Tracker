@@ -6,7 +6,8 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 use tracker_core::{
     find_associate_tab, format_sheet_date, match_dropdown_option, month_abbrev, prepare_sync,
     previous_month, Clock, DailyLimitOutcome, EditInput, Error, Field, GoogleSheet, LimitBand,
-    Removal, RowTemplate, SaveOutcome, SheetPort, SyncStatus, SystemClock, TaskInput,
+    Platform, Removal, RowTemplate, SaveOutcome, SheetPort, SyncStatus, SystemClock, TaskInput,
+    TaskType,
     DAILY_TARGET_MINUTES,
     DAILY_WARNING_MINUTES, TEST_SPREADSHEET_ID,
 };
@@ -142,14 +143,14 @@ pub fn session(state: State<'_, AppState>) -> SessionDto {
         band: band_name(summary.band),
         warning_minutes: DAILY_WARNING_MINUTES,
         target_minutes: DAILY_TARGET_MINUTES,
-        platforms: choices
-            .as_ref()
-            .map(|template| template.platform_options.clone())
-            .unwrap_or_default(),
-        task_types: choices
-            .as_ref()
-            .map(|template| template.task_type_options.clone())
-            .unwrap_or_default(),
+        platforms: known_choices(
+            choices.as_ref().map(|template| template.platform_options.clone()),
+            &Platform::all().map(|item| item.as_str()),
+        ),
+        task_types: known_choices(
+            choices.as_ref().map(|template| template.task_type_options.clone()),
+            &TaskType::all().map(|item| item.as_str()),
+        ),
         entries,
         notice,
         email,
@@ -449,6 +450,19 @@ fn lookup_associate(state: &AppState, trimmed: &str) -> Lookup {
         name.trim(),
         month_abbrev(work_date)
     ))
+}
+
+fn known_choices(from_sheet: Option<Vec<String>>, known: &[&str]) -> Vec<String> {
+    let mut options = from_sheet.unwrap_or_default();
+    for name in known {
+        let present = options
+            .iter()
+            .any(|option| option.trim().eq_ignore_ascii_case(name));
+        if !present {
+            options.push((*name).to_string());
+        }
+    }
+    options
 }
 
 fn template_for_session(state: &AppState) -> Option<RowTemplate> {

@@ -192,6 +192,25 @@ fn collapse_spaces(value: &str) -> String {
     collapsed
 }
 
+/// Turn `='Sanket - Oct'!$C$2:$C$999` into `Sanket - Oct!$C$2:$C$999`.
+///
+/// The sheet name is unquoted once. Calling the values API then quotes it a single time.
+pub fn normalize_sheet_range(raw: &str) -> String {
+    let raw = raw.trim().trim_start_matches('=');
+    let Some((title, cells)) = raw.rsplit_once('!') else {
+        return raw.to_string();
+    };
+    format!("{}!{}", unquote_sheet_title(title), cells.trim())
+}
+
+fn unquote_sheet_title(title: &str) -> String {
+    let title = title.trim();
+    if title.len() >= 2 && title.starts_with('\'') && title.ends_with('\'') {
+        return title[1..title.len() - 1].replace("''", "'");
+    }
+    title.to_string()
+}
+
 /// How to turn a duplicated month tab back into an empty template.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonthClear {
@@ -205,7 +224,7 @@ pub struct MonthClear {
     pub hour_formula: Option<String>,
 }
 
-/// Drop copied task rows. Keep the header, two blank rows, and the footer.
+/// Drop copied task rows. Keep the header, the dropdown template, two blank rows, and the footer.
 /// The SUM covers those two blank rows. The hour formula points at the SUM cell.
 pub fn month_clear_plan(rows: &[Vec<String>]) -> Result<MonthClear, Error> {
     let footer = find_footer_row(rows)
@@ -220,8 +239,10 @@ pub fn month_clear_plan(rows: &[Vec<String>]) -> Result<MonthClear, Error> {
         keep_from -= 1;
         blanks += 1;
     }
+    // Row 2 is the dropdown template. Deleting it removes Trafficking, QA, and the other choices.
+    let delete_start = 2;
     let delete_end = keep_from;
-    let removed = delete_end.saturating_sub(1);
+    let removed = delete_end.saturating_sub(delete_start);
     let footer_after_delete = footer_index - removed;
     let blank_insert_count = 2 - blanks;
     let footer_final = footer_after_delete + blank_insert_count;
@@ -239,7 +260,7 @@ pub fn month_clear_plan(rows: &[Vec<String>]) -> Result<MonthClear, Error> {
     };
     let hour_formula = hour_row.map(|_| format!("=H{sum_row}/60"));
     Ok(MonthClear {
-        delete_start: 1,
+        delete_start,
         delete_end,
         blank_insert_at: footer_after_delete,
         blank_insert_count,
@@ -524,6 +545,7 @@ mod tests {
         hours[7] = "=H12/60".into();
         let rows = vec![
             vec!["Date".into()],
+            vec![String::new(); 12],
             vec!["old task".into()],
             vec!["another".into()],
             vec![String::new(); 12],
@@ -532,10 +554,26 @@ mod tests {
             hours,
         ];
         let plan = month_clear_plan(&rows).unwrap();
-        assert_eq!(plan.delete_start, 1);
-        assert_eq!(plan.delete_end, 3);
+        assert_eq!(plan.delete_start, 2);
+        assert_eq!(plan.delete_end, 4);
         assert_eq!(plan.blank_insert_count, 0);
-        assert_eq!(plan.sum_formula, "=SUM(H2:H3)");
-        assert_eq!(plan.hour_formula.as_deref(), Some("=H4/60"));
+        assert_eq!(plan.sum_formula, "=SUM(H2:H4)");
+        assert_eq!(plan.hour_formula.as_deref(), Some("=H5/60"));
+    }
+
+    #[test]
+    fn a_quoted_sheet_range_keeps_the_tab_name() {
+        assert_eq!(
+            normalize_sheet_range("='Sanket - Oct'!$C$2:$C$999"),
+            "Sanket - Oct!$C$2:$C$999"
+        );
+        assert_eq!(
+            normalize_sheet_range("'Sanket - Oct'!$C$2:$C$999"),
+            "Sanket - Oct!$C$2:$C$999"
+        );
+        assert_eq!(
+            normalize_sheet_range("Sanket - Oct!$C$2:$C$999"),
+            "Sanket - Oct!$C$2:$C$999"
+        );
     }
 }

@@ -8,8 +8,10 @@ use zeroize::Zeroizing;
 
 use crate::auth::SHEET_SHARE_INSTRUCTIONS;
 use crate::error::{Error, GOOGLE_UNREACHABLE};
+use crate::model::{Platform, TaskType};
 use crate::sheet::{
-    find_footer_row, is_associate_month_tab, month_clear_plan, RowTemplate, SheetCell,
+    find_footer_row, is_associate_month_tab, month_clear_plan, normalize_sheet_range, RowTemplate,
+    SheetCell,
     ENTRY_ID_HEADER, MINS_COLUMN_INDEX, TEST_SPREADSHEET_ID,
 };
 use crate::sync::SheetPort;
@@ -285,13 +287,15 @@ impl GoogleSheet {
                 let raw = condition["values"][0]["userEnteredValue"]
                     .as_str()
                     .unwrap_or("")
-                    .trim()
-                    .trim_start_matches('=')
-                    .trim_matches('\'');
+                    .trim();
                 if raw.is_empty() {
                     return Ok(Vec::new());
                 }
-                let rows = self.values(raw)?;
+                let range = normalize_sheet_range(raw);
+                let rows = match self.values(&range) {
+                    Ok(rows) => rows,
+                    Err(_) => return Ok(Vec::new()),
+                };
                 Ok(rows
                     .into_iter()
                     .filter_map(|row| row.into_iter().next())
@@ -423,13 +427,22 @@ impl GoogleSheet {
         let cell = |index: usize| cells.get(index).cloned().unwrap_or(serde_json::Value::Null);
         let date = cell(0);
         let completed = cell(4);
-        Ok(RowTemplate {
+        let mut template = RowTemplate {
             dates_are_serials: is_date_cell(&date) && is_date_cell(&completed),
             status_options: self.dropdown_options(&cell(2))?,
             associate_options: self.dropdown_options(&cell(3))?,
             platform_options: self.dropdown_options(&cell(6))?,
             task_type_options: self.dropdown_options(&cell(8))?,
-        })
+        };
+        template.platform_options = merge_known_choices(
+            template.platform_options,
+            &Platform::all().map(|item| item.as_str()),
+        );
+        template.task_type_options = merge_known_choices(
+            template.task_type_options,
+            &TaskType::all().map(|item| item.as_str()),
+        );
+        Ok(template)
     }
 
     /// Row 2 is the pattern. An emptied tab borrows date format and dropdowns
@@ -450,7 +463,10 @@ impl GoogleSheet {
             if title == except || !is_associate_month_tab(&title) {
                 continue;
             }
-            if template_ready(&self.read_row_template(&title)?) {
+            let Ok(template) = self.read_row_template(&title) else {
+                continue;
+            };
+            if template_ready(&template) {
                 return Ok(Some(title));
             }
         }
@@ -590,8 +606,7 @@ impl SheetPort for GoogleSheet {
         self.forget_rows(title);
         self.batch(json!({ "requests": insert_requests(sheet_id, start) }))?;
         let row_number = start + 1;
-        self.write_user_entered(title, row_number, &values)?;
-        self.collapse_duplicate_entry_ids(title)
+        self.write_user_entered(title, row_number, &values)
     }
 
     fn row_template(&mut self, title: &str) -> Result<RowTemplate, Error> {
@@ -764,21 +779,28 @@ impl SheetPort for GoogleSheet {
         self.clear_copied_rows(new_title)
     }
 
-    fn collapse_duplicate_entry_ids(&mut self, title: &str) -> Result<(), Error> {
-        let rows = self.rendered_values(&format!("{title}!L:L"), "FORMATTED_VALUE")?;
-        let ids = rows
-            .into_iter()
-            .map(|row| row.into_iter().next().unwrap_or_default())
-            .collect::<Vec<_>>();
-        for index in extra_entry_id_rows(&ids) {
-            self.delete_row(title, index)?;
-        }
+    fn collapse_duplicate_entry_ids(&mut self, _title: &str) -> Result<(), Error> {
+        // Duplicate Entry IDs are left in place. Deleting them removed task rows
+        // and the dropdown template that holds Trafficking and QA.
         Ok(())
     }
 }
 
+fn merge_known_choices(mut options: Vec<String>, known: &[&str]) -> Vec<String> {
+    for name in known {
+        let present = options
+            .iter()
+            .any(|option| option.trim().eq_ignore_ascii_case(name));
+        if !present {
+            options.push((*name).to_string());
+        }
+    }
+    options
+}
+
 /// Rows to delete so each Entry ID remains once. The newest copy stays.
 /// Higher indexes are first, so deleting them does not shift the rows still to remove.
+#[cfg(test)]
 fn extra_entry_id_rows(ids: &[String]) -> Vec<usize> {
     let mut newest = HashMap::new();
     let mut extras = Vec::new();

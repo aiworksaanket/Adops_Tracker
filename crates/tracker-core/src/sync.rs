@@ -1184,7 +1184,7 @@ mod tests {
     }
 
     fn month_template(subjects: &[&str]) -> Vec<Vec<String>> {
-        let mut rows = vec![header_row()];
+        let mut rows = vec![header_row(), vec![String::new(); 12]];
         for subject in subjects {
             let mut row = vec![String::new(); 12];
             row[1] = (*subject).to_string();
@@ -1277,7 +1277,7 @@ mod tests {
             .any(|row| row.get(11).map(String::as_str) == Some(entry.entry_id.as_str())));
         assert!(created
             .iter()
-            .any(|row| row.get(MINS_COLUMN_INDEX).map(String::as_str) == Some("=SUM(H2:H3)")));
+            .any(|row| row.get(MINS_COLUMN_INDEX).map(String::as_str) == Some("=SUM(H2:H4)")));
         assert!(created
             .iter()
             .any(|row| row.iter().any(|cell| cell.contains("Total Min ="))));
